@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "storage"]
+members = ["core", "storage", "templates", "sandbox"]
 resolver = "3"
 
 [workspace.package]
