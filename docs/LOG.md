@@ -45,3 +45,21 @@
   - When `tx.commit()` returns an error, the handle sets `needs_reload = true` and rejects further `apply()` calls with `ReloadRequired` until `reload()` succeeds (tested using a real SQLite `DEFERRABLE INITIALLY DEFERRED` foreign-key trigger).
   - Out-of-range `u64` IDs (`> i64::MAX`) are checked with `i64::try_from` before mutating or querying, never wrapped.
   - **Important limitation:** killing a process (`child.kill()`) proves crash safety against abrupt process termination, **not** safety against power loss (where disk/OS write-back caching and filesystem metadata durability matter).
+
+## 2026-12-30 — Task 04 Step 1: `orbit-coordinator` HTTP/JSON coordinator
+- **Change:** Added workspace member `coordinator` (`orbit-coordinator`) with `axum = "=0.8.4"` (keeping all existing version pins unchanged, including `serde = "=1.0.228"`). Extended `orbit-storage` with `job_settings (job_id, seed, blocks, wasm_sha256)`, `results (job_id, attempt_id, sha256, bytes)`, `create_job_with_settings`, `load_job_settings`, `save_result`, `load_result`, and `list_jobs`. Implemented single-writer `Coordinator` (`tick(now)`, configurable lease 30 s and heartbeat 5 s, post-change fail/assemble/succeed checks, reload on `Conflict`/`ReloadRequired`/`CommitUncertain`), bearer-token auth middleware (`ORBIT_TOKEN`), CLI (`--db`, `--wasm`, `--listen`), and all 8 routes (`POST /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/cancel`, `POST /work/lease`, `POST /work/{job}/{attempt}/heartbeat`, `POST /work/{job}/{attempt}/result`, `POST /work/{job}/{attempt}/abandon`, `GET /wasm/{sha256}`). Updated `docs/TASK-04.md` and `Cargo.lock`.
+- **Test result:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -- --nocapture` all passed across all 5 workspace crates with zero warnings.
+  - `orbit-coordinator`: 9 passed, 0 failed (`coordinator.rs`).
+  - `orbit-core`: 14 unit tests + 10,000-case `proptest` passed (`commits=3816, late_uploads=9981, late_commits=1449, cancels=4827, task_failures=379, job_succeeded=1604, active_to_pending=19071, invalid_rejected=291434`).
+  - `orbit-montecarlo`: 1 passed.
+  - `orbit-sandbox`: 3 passed.
+  - `orbit-storage`: 2 unit tests + 5 integration tests + 50-run crash test passed (`runs=50, attempts=50, total_reported=724, total_saved=749, extra_unreported=25`).
+- **Decisions & limits:**
+  - Workers use HTTP/JSON for now; the spec's gRPC transport comes later.
+  - **Security limits:** a lying worker is not yet detected (no audits/canaries yet), and traffic is not encrypted (trusted LAN only; TLS comes later).
+  - Leasing selects only `PENDING` tasks ordered by lowest `job_id` then lowest `task_id` so two workers never receive the same block.
+  - Result bytes are saved idempotently before any state transition; repeated uploads with identical bytes resume from the attempt's current state (or return `200 duplicate` if already accepted), while a different value returns `409 Conflict`.
+  - `tick(now)` expires `LEASED`/`RUNNING` attempts and abandons `UPLOADED`/`VERIFYING` attempts past their deadline so a failed write cannot leave a task stuck.
+  - `POST /work/{job}/{attempt}/abandon` frees the block immediately for the owner's Stop button without counting as a failure.
+  - Fixed a test-helper issue after the first test run: removed `stream.shutdown().await` before reading in `coordinator/tests/coordinator.rs` because half-closing caused empty responses on Windows loopback.
+  - **Unfinished (Step 2):** restart recovery (`DRAFT`/`READY` cancelled, `LEASED`/`RUNNING` fresh deadlines, `UPLOADED`/`VERIFYING` abandoned) and the stop/restart mid-job test are intentionally deferred until Step 1 is approved.

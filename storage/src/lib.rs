@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use orbit_core::{Changes, Event, JobId, State};
+use orbit_core::{AttemptId, Changes, Event, JobId, State};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
@@ -15,6 +15,21 @@ use sqlx::{Row, SqlitePool};
 pub const EVENT_FORMAT_VERSION: i64 = 1;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Immutable settings stored alongside a job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSettings {
+    pub seed: u64,
+    pub blocks: u64,
+    pub wasm_sha256: String,
+}
+
+/// Verified result bytes stored for a single attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredResult {
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
 
 /// Errors returned by [`EventStore`] and [`JobHandle`].
 #[derive(Debug)]
@@ -25,6 +40,13 @@ pub enum StorageError {
     NotFound { job_id: JobId },
     /// A concurrent or duplicate write hit a uniqueness/version conflict.
     Conflict { job_id: JobId, version: u64 },
+    /// Stored result bytes already exist for this attempt with a different value or hash.
+    ResultMismatch {
+        job_id: JobId,
+        attempt_id: AttemptId,
+    },
+    /// Invalid job settings stored in or passed to SQLite.
+    InvalidSettings { job_id: JobId, message: String },
     /// `COMMIT` returned an error, so durability is unknown and the handle must reload.
     CommitUncertain {
         job_id: JobId,
@@ -83,6 +105,14 @@ impl fmt::Display for StorageError {
             Self::NotFound { job_id } => write!(f, "job {} not found", job_id.0),
             Self::Conflict { job_id, version } => {
                 write!(f, "conflict writing job {} at version {version}", job_id.0)
+            }
+            Self::ResultMismatch { job_id, attempt_id } => write!(
+                f,
+                "stored result mismatch for job {} attempt {}",
+                job_id.0, attempt_id.0
+            ),
+            Self::InvalidSettings { job_id, message } => {
+                write!(f, "invalid settings for job {}: {message}", job_id.0)
             }
             Self::CommitUncertain {
                 job_id,
@@ -229,6 +259,31 @@ impl EventStore {
         .execute(&pool)
         .await?;
 
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS job_settings (
+                job_id INTEGER PRIMARY KEY,
+                seed BLOB NOT NULL CHECK (length(seed) = 8),
+                blocks INTEGER NOT NULL CHECK (blocks >= 1 AND blocks <= 1000),
+                wasm_sha256 TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS results (
+                job_id INTEGER NOT NULL,
+                attempt_id INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                bytes BLOB NOT NULL,
+                PRIMARY KEY (job_id, attempt_id),
+                FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
         Ok(Self { pool })
     }
 
@@ -255,6 +310,189 @@ impl EventStore {
             state: State::new(job_id),
             needs_reload: false,
         })
+    }
+
+    /// Explicitly creates a new job together with its immutable settings in one transaction.
+    pub async fn create_job_with_settings(
+        &self,
+        job_id: JobId,
+        settings: &JobSettings,
+    ) -> Result<JobHandle, StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        if !(1..=1000).contains(&settings.blocks) {
+            return Err(StorageError::InvalidSettings {
+                job_id,
+                message: format!("blocks must be in 1..=1000, got {}", settings.blocks),
+            });
+        }
+        let blocks_sql = check_i64("blocks", settings.blocks)?;
+        let seed_bytes = settings.seed.to_le_bytes();
+
+        let mut tx = self.pool.begin().await?;
+        if let Err(err) = sqlx::query("INSERT INTO jobs (job_id, head_version) VALUES (?1, 0)")
+            .bind(job_id_sql)
+            .execute(&mut *tx)
+            .await
+        {
+            let _ = tx.rollback().await;
+            if is_unique_violation(&err) {
+                return Err(StorageError::Conflict { job_id, version: 0 });
+            }
+            return Err(StorageError::Db(err));
+        }
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO job_settings (job_id, seed, blocks, wasm_sha256) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(job_id_sql)
+        .bind(&seed_bytes[..])
+        .bind(blocks_sql)
+        .bind(&settings.wasm_sha256)
+        .execute(&mut *tx)
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(StorageError::Db(err));
+        }
+
+        tx.commit().await?;
+
+        Ok(JobHandle {
+            store: self.clone(),
+            state: State::new(job_id),
+            needs_reload: false,
+        })
+    }
+
+    /// Loads immutable settings for `job_id`.
+    pub async fn load_job_settings(&self, job_id: JobId) -> Result<JobSettings, StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        let row =
+            sqlx::query("SELECT seed, blocks, wasm_sha256 FROM job_settings WHERE job_id = ?1")
+                .bind(job_id_sql)
+                .fetch_optional(&self.pool)
+                .await?;
+
+        let Some(row) = row else {
+            return Err(StorageError::NotFound { job_id });
+        };
+
+        let seed_blob: Vec<u8> = row.try_get("seed")?;
+        let seed_bytes: [u8; 8] =
+            seed_blob
+                .try_into()
+                .map_err(|_| StorageError::InvalidSettings {
+                    job_id,
+                    message: "seed blob must be 8 bytes".to_owned(),
+                })?;
+        let blocks_sql: i64 = row.try_get("blocks")?;
+        let blocks = u64::try_from(blocks_sql).map_err(|_| StorageError::InvalidSettings {
+            job_id,
+            message: format!("invalid negative blocks {blocks_sql}"),
+        })?;
+        let wasm_sha256: String = row.try_get("wasm_sha256")?;
+
+        Ok(JobSettings {
+            seed: u64::from_le_bytes(seed_bytes),
+            blocks,
+            wasm_sha256,
+        })
+    }
+
+    /// Persists verified result bytes for an attempt.
+    ///
+    /// Repeating the exact same `(sha256, bytes)` succeeds idempotently;
+    /// supplying a different value returns [`StorageError::ResultMismatch`].
+    pub async fn save_result(
+        &self,
+        job_id: JobId,
+        attempt_id: AttemptId,
+        sha256: &str,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        let attempt_id_sql = check_i64("attempt_id", attempt_id.0)?;
+
+        let mut tx = self.pool.begin().await?;
+        match sqlx::query(
+            "INSERT INTO results (job_id, attempt_id, sha256, bytes) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(job_id_sql)
+        .bind(attempt_id_sql)
+        .bind(sha256)
+        .bind(bytes)
+        .execute(&mut *tx)
+        .await
+        {
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) if is_unique_violation(&err) => {
+                let row = sqlx::query(
+                    "SELECT sha256, bytes FROM results WHERE job_id = ?1 AND attempt_id = ?2",
+                )
+                .bind(job_id_sql)
+                .bind(attempt_id_sql)
+                .fetch_one(&mut *tx)
+                .await?;
+                let existing_hash: String = row.try_get("sha256")?;
+                let existing_bytes: Vec<u8> = row.try_get("bytes")?;
+                tx.rollback().await?;
+                if existing_hash == sha256 && existing_bytes == bytes {
+                    Ok(())
+                } else {
+                    Err(StorageError::ResultMismatch { job_id, attempt_id })
+                }
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(StorageError::Db(err))
+            }
+        }
+    }
+
+    /// Loads saved result bytes for an attempt, if any.
+    pub async fn load_result(
+        &self,
+        job_id: JobId,
+        attempt_id: AttemptId,
+    ) -> Result<Option<StoredResult>, StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        let attempt_id_sql = check_i64("attempt_id", attempt_id.0)?;
+
+        let row =
+            sqlx::query("SELECT sha256, bytes FROM results WHERE job_id = ?1 AND attempt_id = ?2")
+                .bind(job_id_sql)
+                .bind(attempt_id_sql)
+                .fetch_optional(&self.pool)
+                .await?;
+
+        match row {
+            Some(row) => Ok(Some(StoredResult {
+                sha256: row.try_get("sha256")?,
+                bytes: row.try_get("bytes")?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all known job IDs in ascending order.
+    pub async fn list_jobs(&self) -> Result<Vec<JobId>, StorageError> {
+        let rows = sqlx::query("SELECT job_id FROM jobs ORDER BY job_id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut jobs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let job_id_sql: i64 = row.try_get("job_id")?;
+            let job_id = u64::try_from(job_id_sql).map_err(|_| StorageError::IdOutOfRange {
+                kind: "job_id",
+                value: job_id_sql as u64,
+            })?;
+            jobs.push(JobId(job_id));
+        }
+        Ok(jobs)
     }
 
     /// Replays all stored events for `job_id` and verifies they end at `jobs.head_version`.

@@ -1,0 +1,18 @@
+[package]
+name = "orbit-coordinator"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+axum = { version = "=0.8.4", default-features = false, features = ["http1", "json", "tokio"] }
+hex = "=0.4.3"
+orbit-core = { path = "../core" }
+orbit-storage = { path = "../storage" }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.140"
+sha2 = "=0.10.9"
+tokio = { version = "=1.45.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+orbit-montecarlo = { path = "../templates" }
+tempfile = "=3.27.0"
