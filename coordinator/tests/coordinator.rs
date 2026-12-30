@@ -8,8 +8,9 @@ use orbit_coordinator::{
 };
 use orbit_core::{AttemptId, AttemptState, Event, JobId, JobState, TaskId};
 use orbit_montecarlo::{SAMPLES_PER_BLOCK, run_block};
-use orbit_storage::EventStore;
+use orbit_storage::{EventStore, JobSettings};
 use sha2::{Digest, Sha256};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -889,4 +890,483 @@ async fn auth_required_on_every_route_and_binary_refuses_without_token() {
     assert!(!output.status.success());
 
     srv.stop().await;
+}
+
+async fn install_commit_guard(db_path: &std::path::Path) -> sqlx::SqlitePool {
+    let options = SqliteConnectOptions::new()
+        .filename(db_path)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE IF NOT EXISTS guard_parent (id INTEGER PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS guard_child (
+            id INTEGER PRIMARY KEY,
+            parent_id INTEGER NOT NULL REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool
+}
+
+#[tokio::test]
+async fn tick_keeps_deadline_on_write_error_and_continues_other_jobs() {
+    let srv = TestServer::start().await;
+    let (_, b1) = srv
+        .post_json("/jobs", &CreateJobRequest { seed: 1, blocks: 1 })
+        .await;
+    let (_, b2) = srv
+        .post_json("/jobs", &CreateJobRequest { seed: 2, blocks: 1 })
+        .await;
+    let j1: CreateJobResponse = serde_json::from_slice(&b1).unwrap();
+    let j2: CreateJobResponse = serde_json::from_slice(&b2).unwrap();
+
+    let (_, l1) = srv
+        .post_json(
+            "/work/lease",
+            &LeaseRequest {
+                worker: "w1".to_owned(),
+            },
+        )
+        .await;
+    let (_, l2) = srv
+        .post_json(
+            "/work/lease",
+            &LeaseRequest {
+                worker: "w2".to_owned(),
+            },
+        )
+        .await;
+    let lease1: LeaseResponse = serde_json::from_slice(&l1).unwrap();
+    let lease2: LeaseResponse = serde_json::from_slice(&l2).unwrap();
+    assert_eq!(lease1.job_id, j1.job_id);
+    assert_eq!(lease2.job_id, j2.job_id);
+
+    // Force only job 1's COMMIT to fail with a deferred FK violation.
+    let guard = install_commit_guard(&srv.db_path).await;
+    sqlx::query(&format!(
+        "CREATE TRIGGER fail_j1 AFTER INSERT ON events WHEN NEW.job_id = {}
+        BEGIN
+            INSERT INTO guard_child (parent_id) VALUES (999);
+        END",
+        j1.job_id
+    ))
+    .execute(&guard)
+    .await
+    .unwrap();
+
+    let past = Instant::now() + Duration::from_secs(31);
+    assert!(srv.coordinator.tick(past).await.is_err());
+
+    // Job 2 must STILL have been processed despite job 1's error, while job 1 stayed LEASED.
+    let check_store = EventStore::open(&srv.db_path).await.unwrap();
+    let loaded1 = check_store.load(JobId(j1.job_id)).await.unwrap();
+    let loaded2 = check_store.load(JobId(j2.job_id)).await.unwrap();
+    assert_eq!(
+        loaded1
+            .attempt(AttemptId(lease1.attempt_id))
+            .unwrap()
+            .state(),
+        AttemptState::Leased
+    );
+    assert_eq!(
+        loaded2
+            .attempt(AttemptId(lease2.attempt_id))
+            .unwrap()
+            .state(),
+        AttemptState::Expired
+    );
+    check_store.close().await;
+
+    // Remove fault and tick again: job 1's deadline was KEPT, so it now expires cleanly.
+    sqlx::query("DROP TRIGGER fail_j1")
+        .execute(&guard)
+        .await
+        .unwrap();
+    srv.coordinator.tick(past).await.unwrap();
+
+    let check_store = EventStore::open(&srv.db_path).await.unwrap();
+    let loaded1 = check_store.load(JobId(j1.job_id)).await.unwrap();
+    assert_eq!(
+        loaded1
+            .attempt(AttemptId(lease1.attempt_id))
+            .unwrap()
+            .state(),
+        AttemptState::Expired
+    );
+    check_store.close().await;
+    guard.close().await;
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn tick_retries_failed_final_write_on_unfinished_job() {
+    let srv = TestServer::start().await;
+    let (_, body) = srv
+        .post_json(
+            "/jobs",
+            &CreateJobRequest {
+                seed: 21,
+                blocks: 1,
+            },
+        )
+        .await;
+    let created: CreateJobResponse = serde_json::from_slice(&body).unwrap();
+    let (_, body) = srv
+        .post_json(
+            "/work/lease",
+            &LeaseRequest {
+                worker: "w1".to_owned(),
+            },
+        )
+        .await;
+    let lease: LeaseResponse = serde_json::from_slice(&body).unwrap();
+
+    // Force only JobBeginAssembling to fail at COMMIT time.
+    let guard = install_commit_guard(&srv.db_path).await;
+    sqlx::query(
+        "CREATE TRIGGER fail_assemble AFTER INSERT ON events
+        WHEN NEW.event LIKE '%JobBeginAssembling%'
+        BEGIN
+            INSERT INTO guard_child (parent_id) VALUES (999);
+        END",
+    )
+    .execute(&guard)
+    .await
+    .unwrap();
+
+    let hits = run_block(21, 0);
+    let (status, _) = srv
+        .post_json(
+            &format!("/work/{}/{}/result", lease.job_id, lease.attempt_id),
+            &ResultRequest { hits },
+        )
+        .await;
+    assert_eq!(status, 500);
+
+    // Task committed (1/1), but job is still RUNNING because JobBeginAssembling failed.
+    let (_, body) = srv.get(&format!("/jobs/{}", created.job_id)).await;
+    let mid: JobStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(mid.status, "RUNNING");
+    assert_eq!(mid.committed_tasks, 1);
+    assert_eq!(mid.total_tasks, 1);
+
+    // Drop the fault and call tick() with NO expired deadlines: it must retry and succeed.
+    sqlx::query("DROP TRIGGER fail_assemble")
+        .execute(&guard)
+        .await
+        .unwrap();
+    srv.coordinator.tick(Instant::now()).await.unwrap();
+
+    let (_, body) = srv.get(&format!("/jobs/{}", created.job_id)).await;
+    let done: JobStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(done.status, "SUCCEEDED");
+    assert_eq!(done.hits, Some(hits));
+    assert_eq!(done.samples, Some(SAMPLES_PER_BLOCK));
+    assert_eq!(done.pi, Some(4.0 * hits as f64 / SAMPLES_PER_BLOCK as f64));
+
+    guard.close().await;
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn create_job_advances_next_job_id_before_write() {
+    let srv = TestServer::start().await;
+    let guard = install_commit_guard(&srv.db_path).await;
+    sqlx::query(
+        "CREATE TRIGGER fail_job_1 AFTER INSERT ON jobs WHEN NEW.job_id = 1
+        BEGIN
+            INSERT INTO guard_child (parent_id) VALUES (999);
+        END",
+    )
+    .execute(&guard)
+    .await
+    .unwrap();
+
+    // First job fails at COMMIT on job_id = 1.
+    let (status, _) = srv
+        .post_json("/jobs", &CreateJobRequest { seed: 1, blocks: 1 })
+        .await;
+    assert_eq!(status, 500);
+
+    // Even after dropping the trigger, next job must use job_id = 2 (not reuse 1).
+    sqlx::query("DROP TRIGGER fail_job_1")
+        .execute(&guard)
+        .await
+        .unwrap();
+    let (status, body) = srv
+        .post_json("/jobs", &CreateJobRequest { seed: 2, blocks: 1 })
+        .await;
+    assert_eq!(status, 201);
+    let created: CreateJobResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(created.job_id, 2);
+
+    guard.close().await;
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn restart_recovery_mid_job_and_draft_ready_cancelled() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("restart.db");
+    let wasm = wasm_bytes();
+    let wasm_hash = sha256_hex(&wasm);
+    let seed = 77u64;
+    let blocks = 5u64;
+
+    // Server 1: start a 5-block job with attempts in COMMITTED, LEASED, RUNNING,
+    // UPLOADED, and VERIFYING states.
+    let coord1 = Coordinator::open(
+        &db_path,
+        wasm.clone(),
+        TOKEN.to_owned(),
+        CoordinatorConfig::default(),
+    )
+    .await
+    .unwrap();
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let router1 = coord1.router();
+    let task1 = tokio::spawn(async move {
+        let _ = axum::serve(listener1, router1).await;
+    });
+
+    let main_id = coord1
+        .create_job(CreateJobRequest { seed, blocks })
+        .await
+        .unwrap();
+    let mut leases = Vec::new();
+    for i in 0..blocks {
+        let lease = coord1
+            .lease_work(&format!("w{i}"), Instant::now())
+            .await
+            .unwrap()
+            .expect("lease");
+        leases.push(lease);
+    }
+
+    // Block 0 (attempt 1): committed before crash.
+    let hits0 = run_block(seed, 0);
+    coord1
+        .submit_result(
+            main_id,
+            AttemptId(leases[0].attempt_id),
+            hits0,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+
+    // Block 1 (attempt 2): stays LEASED.
+    // Block 2 (attempt 3): heartbeat moves it to RUNNING.
+    coord1
+        .heartbeat(main_id, AttemptId(leases[2].attempt_id), Instant::now())
+        .await
+        .unwrap();
+
+    // Stop server 1 completely.
+    let _ = addr1;
+    task1.abort();
+    let _ = task1.await;
+    coord1.close().await;
+
+    // Put block 3 in UPLOADED, block 4 in VERIFYING, and add a DRAFT job and READY job.
+    let side = EventStore::open(&db_path).await.unwrap();
+    let mut main_handle = side.open_job(main_id).await.unwrap();
+    main_handle
+        .apply(Event::StartAttempt {
+            attempt_id: AttemptId(leases[3].attempt_id),
+        })
+        .await
+        .unwrap();
+    main_handle
+        .apply(Event::UploadAttempt {
+            attempt_id: AttemptId(leases[3].attempt_id),
+        })
+        .await
+        .unwrap();
+    main_handle
+        .apply(Event::StartAttempt {
+            attempt_id: AttemptId(leases[4].attempt_id),
+        })
+        .await
+        .unwrap();
+    main_handle
+        .apply(Event::UploadAttempt {
+            attempt_id: AttemptId(leases[4].attempt_id),
+        })
+        .await
+        .unwrap();
+    main_handle
+        .apply(Event::StartVerifyingAttempt {
+            attempt_id: AttemptId(leases[4].attempt_id),
+        })
+        .await
+        .unwrap();
+
+    let draft_id = JobId(10);
+    let _draft_handle = side
+        .create_job_with_settings(
+            draft_id,
+            &JobSettings {
+                seed: 1,
+                blocks: 1,
+                wasm_sha256: wasm_hash.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let ready_id = JobId(11);
+    let mut ready_handle = side
+        .create_job_with_settings(
+            ready_id,
+            &JobSettings {
+                seed: 2,
+                blocks: 1,
+                wasm_sha256: wasm_hash,
+            },
+        )
+        .await
+        .unwrap();
+    ready_handle
+        .apply(Event::AddTask {
+            task_id: TaskId(1),
+            deps: vec![],
+        })
+        .await
+        .unwrap();
+    ready_handle.apply(Event::JobReady).await.unwrap();
+    drop(main_handle);
+    drop(_draft_handle);
+    drop(ready_handle);
+    side.close().await;
+
+    // Server 2: restart on the SAME database file.
+    let coord2 = Coordinator::open(
+        &db_path,
+        wasm,
+        TOKEN.to_owned(),
+        CoordinatorConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    // DRAFT and READY jobs must be CANCELLED after restart.
+    assert_eq!(coord2.get_job(draft_id).await.unwrap().status, "CANCELLED");
+    assert_eq!(coord2.get_job(ready_id).await.unwrap().status, "CANCELLED");
+
+    // Main job is still RUNNING with block 0 committed.
+    let after_restart = coord2.get_job(main_id).await.unwrap();
+    assert_eq!(after_restart.status, "RUNNING");
+    assert_eq!(after_restart.committed_tasks, 1);
+    assert_eq!(after_restart.total_tasks, 5);
+
+    // UPLOADED and VERIFYING attempts were abandoned (0 failures); LEASED and RUNNING stayed live.
+    let check_store = EventStore::open(&db_path).await.unwrap();
+    let loaded = check_store.load(main_id).await.unwrap();
+    assert_eq!(
+        loaded
+            .attempt(AttemptId(leases[1].attempt_id))
+            .unwrap()
+            .state(),
+        AttemptState::Leased
+    );
+    assert_eq!(
+        loaded
+            .attempt(AttemptId(leases[2].attempt_id))
+            .unwrap()
+            .state(),
+        AttemptState::Running
+    );
+    assert_eq!(
+        loaded
+            .attempt(AttemptId(leases[3].attempt_id))
+            .unwrap()
+            .state(),
+        AttemptState::Abandoned
+    );
+    assert_eq!(
+        loaded
+            .attempt(AttemptId(leases[4].attempt_id))
+            .unwrap()
+            .state(),
+        AttemptState::Abandoned
+    );
+    assert_eq!(loaded.task(TaskId(4)).unwrap().failure_count(), 0);
+    assert_eq!(loaded.task(TaskId(5)).unwrap().failure_count(), 0);
+    check_store.close().await;
+
+    // LEASED and RUNNING got fresh deadlines: heartbeats succeed and they finish their blocks.
+    coord2
+        .heartbeat(main_id, AttemptId(leases[1].attempt_id), Instant::now())
+        .await
+        .unwrap();
+    coord2
+        .heartbeat(main_id, AttemptId(leases[2].attempt_id), Instant::now())
+        .await
+        .unwrap();
+    coord2
+        .submit_result(
+            main_id,
+            AttemptId(leases[1].attempt_id),
+            run_block(seed, 1),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+    coord2
+        .submit_result(
+            main_id,
+            AttemptId(leases[2].attempt_id),
+            run_block(seed, 2),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+
+    // Re-lease and finish the abandoned blocks 3 and 4.
+    for expected_block in [3u64, 4u64] {
+        let lease = coord2
+            .lease_work("recovery-worker", Instant::now())
+            .await
+            .unwrap()
+            .expect("freed block must be leasable");
+        assert_eq!(lease.job_id, main_id.0);
+        assert_eq!(lease.block, expected_block);
+        coord2
+            .submit_result(
+                main_id,
+                AttemptId(lease.attempt_id),
+                run_block(seed, lease.block),
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let expected_hits: u64 = (0..blocks).map(|b| run_block(seed, b)).sum();
+    let expected_samples = blocks * SAMPLES_PER_BLOCK;
+    let done = coord2.get_job(main_id).await.unwrap();
+    assert_eq!(done.status, "SUCCEEDED");
+    assert_eq!(done.committed_tasks, 5);
+    assert_eq!(done.hits, Some(expected_hits));
+    assert_eq!(done.samples, Some(expected_samples));
+    assert_eq!(
+        done.pi,
+        Some(4.0 * expected_hits as f64 / expected_samples as f64)
+    );
+
+    coord2.close().await;
 }

@@ -15,4 +15,5 @@ tokio = { version = "=1.45.1", features = ["macros", "net", "rt-multi-thread", "
 
 [dev-dependencies]
 orbit-montecarlo = { path = "../templates" }
+sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "=3.27.0"

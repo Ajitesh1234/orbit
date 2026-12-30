@@ -23,6 +23,8 @@ Add workspace member `coordinator` (package `orbit-coordinator`): one `axum` ser
 - Late result from an EXPIRED attempt counts if the task is uncommitted. Repeating an upload with the same value returns success and changes nothing; a repeated upload with a different value gets 409. A superseded or cancelled attempt gets 409.
 - After every change and at start-up: fail a task with 10 failures and no live attempt; when all tasks are committed, assemble and succeed.
 - Restart: LEASED and RUNNING attempts get a fresh deadline; UPLOADED and VERIFYING are abandoned. Jobs still DRAFT or READY are cancelled.
+- `tick(now)`: remove a deadline only after its change is saved; one job's error must not skip the others. Run the fail/assemble/succeed checks for every unfinished job so a failed final write is retried.
+- `create_job`: advance `next_job_id` before writing the new job.
 - `orbit-storage` may gain: job settings (seed, blocks, wasm hash), saved result bytes, and listing jobs.
 
 ## Do it in two steps, each passing all checks

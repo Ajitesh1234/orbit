@@ -210,8 +210,9 @@ impl IntoResponse for CoordinatorError {
 }
 
 impl Coordinator {
-    /// Opens the SQLite event store, loads the `.wasm` module, loads existing jobs,
-    /// and runs post-change checks.
+    /// Opens the SQLite event store, loads the `.wasm` module, recovers existing jobs
+    /// (cancelling `DRAFT`/`READY` jobs, abandoning `UPLOADED`/`VERIFYING` attempts,
+    /// giving `LEASED`/`RUNNING` attempts fresh deadlines), and runs post-change checks.
     pub async fn open(
         db_path: impl AsRef<Path>,
         wasm_bytes: Vec<u8>,
@@ -224,14 +225,60 @@ impl Coordinator {
 
         let store = EventStore::open(db_path).await?;
         let wasm_sha256 = sha256_hex(&wasm_bytes);
+        let now = Instant::now();
 
         let job_ids = store.list_jobs().await?;
         let mut jobs = BTreeMap::new();
+        let mut deadlines = BTreeMap::new();
         let mut next_job_id = 1u64;
 
         for job_id in job_ids {
-            let handle = store.open_job(job_id).await?;
+            let mut handle = store.open_job(job_id).await?;
             let settings = store.load_job_settings(job_id).await?;
+
+            match handle.state().job() {
+                JobState::Draft | JobState::Ready => {
+                    apply_event_or_reload(&mut handle, Event::JobCancel).await?;
+                    apply_event_or_reload(&mut handle, Event::JobFinishCancel).await?;
+                }
+                JobState::Cancelling => {
+                    apply_event_or_reload(&mut handle, Event::JobFinishCancel).await?;
+                }
+                JobState::Running | JobState::Suspended => {
+                    let to_abandon: Vec<AttemptId> = handle
+                        .state()
+                        .attempts()
+                        .iter()
+                        .filter_map(|(&aid, attempt)| {
+                            matches!(
+                                attempt.state(),
+                                AttemptState::Uploaded | AttemptState::Verifying
+                            )
+                            .then_some(aid)
+                        })
+                        .collect();
+
+                    for attempt_id in to_abandon {
+                        apply_event_or_reload(&mut handle, Event::AbandonAttempt { attempt_id })
+                            .await?;
+                    }
+
+                    let fresh_deadline = now + config.lease_duration;
+                    for (&attempt_id, attempt) in handle.state().attempts() {
+                        if matches!(
+                            attempt.state(),
+                            AttemptState::Leased | AttemptState::Running
+                        ) {
+                            deadlines.insert((job_id, attempt_id), fresh_deadline);
+                        }
+                    }
+                }
+                JobState::Assembling
+                | JobState::Succeeded
+                | JobState::Cancelled
+                | JobState::Failed => {}
+            }
+
             let next_attempt_id = handle
                 .state()
                 .attempts()
@@ -252,7 +299,7 @@ impl Coordinator {
         let coordinator = Self {
             inner: Arc::new(Mutex::new(CoordinatorInner {
                 jobs,
-                deadlines: BTreeMap::new(),
+                deadlines,
                 next_job_id,
             })),
             store,
@@ -321,7 +368,11 @@ impl Coordinator {
     }
 
     /// Expires `LEASED`/`RUNNING` attempts and abandons `UPLOADED`/`VERIFYING`
-    /// attempts whose deadline is at or before `now`, then runs post-change checks.
+    /// attempts whose deadline is at or before `now`, then runs fail/assemble/succeed
+    /// checks for every unfinished job.
+    ///
+    /// A deadline is removed only after its state change is saved; one job's error
+    /// never prevents other jobs from being processed.
     pub async fn tick(&self, now: Instant) -> Result<(), CoordinatorError> {
         let mut inner = self.inner.lock().await;
         let expired_keys: Vec<(JobId, AttemptId)> = inner
@@ -330,13 +381,15 @@ impl Coordinator {
             .filter_map(|(&key, &deadline)| (deadline <= now).then_some(key))
             .collect();
 
-        let mut touched_jobs = Vec::new();
+        let mut first_err: Option<CoordinatorError> = None;
+
         for (job_id, attempt_id) in expired_keys {
-            inner.deadlines.remove(&(job_id, attempt_id));
             let Some(entry) = inner.jobs.get_mut(&job_id) else {
+                inner.deadlines.remove(&(job_id, attempt_id));
                 continue;
             };
             let Some(attempt) = entry.handle.state().attempt(attempt_id) else {
+                inner.deadlines.remove(&(job_id, attempt_id));
                 continue;
             };
             let event = match attempt.state() {
@@ -353,16 +406,45 @@ impl Coordinator {
                 | AttemptState::Superseded => None,
             };
 
-            if let Some(event) = event {
-                apply_event_or_reload(&mut entry.handle, event).await?;
-                touched_jobs.push(job_id);
+            match event {
+                Some(event) => match apply_event_or_reload(&mut entry.handle, event).await {
+                    Ok(()) => {
+                        inner.deadlines.remove(&(job_id, attempt_id));
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                },
+                None => {
+                    inner.deadlines.remove(&(job_id, attempt_id));
+                }
             }
         }
 
-        for job_id in touched_jobs {
-            run_post_change_checks_for_job(&mut inner, job_id).await?;
+        // Run fail/assemble/succeed checks for every unfinished job so a failed
+        // final write is retried on subsequent ticks.
+        let unfinished_jobs: Vec<JobId> = inner
+            .jobs
+            .iter()
+            .filter_map(|(&job_id, entry)| {
+                (!entry.handle.state().job().is_terminal()).then_some(job_id)
+            })
+            .collect();
+
+        for job_id in unfinished_jobs {
+            if let Err(err) = run_post_change_checks_for_job(&mut inner, job_id).await
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
-        Ok(())
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Creates a job with one task per block and advances it to `RUNNING`.
@@ -375,6 +457,7 @@ impl Coordinator {
 
         let mut inner = self.inner.lock().await;
         let job_id = JobId(inner.next_job_id);
+        inner.next_job_id = inner.next_job_id.saturating_add(1);
         let settings = JobSettings {
             seed: req.seed,
             blocks: req.blocks,
@@ -385,7 +468,6 @@ impl Coordinator {
             .store
             .create_job_with_settings(job_id, &settings)
             .await?;
-        inner.next_job_id = inner.next_job_id.saturating_add(1);
 
         for task_num in 1..=req.blocks {
             apply_event_or_reload(

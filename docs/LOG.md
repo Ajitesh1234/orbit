@@ -63,3 +63,15 @@
   - `POST /work/{job}/{attempt}/abandon` frees the block immediately for the owner's Stop button without counting as a failure.
   - Fixed a test-helper issue after the first test run: removed `stream.shutdown().await` before reading in `coordinator/tests/coordinator.rs` because half-closing caused empty responses on Windows loopback.
   - **Unfinished (Step 2):** restart recovery (`DRAFT`/`READY` cancelled, `LEASED`/`RUNNING` fresh deadlines, `UPLOADED`/`VERIFYING` abandoned) and the stop/restart mid-job test are intentionally deferred until Step 1 is approved.
+
+## 2026-12-30 — Task 04 Step 2: restart recovery and write-failure hardening
+- **Change:** Implemented restart recovery in `Coordinator::open` (`DRAFT`/`READY` jobs cancelled, `CANCELLING` finished, `UPLOADED`/`VERIFYING` attempts abandoned without counting as failures, `LEASED`/`RUNNING` attempts given fresh deadlines, post-change checks run on all jobs). Hardened `tick(now)` to remove a deadline only after its state change saves, continue processing other jobs when one job errors, and run fail/assemble/succeed checks for every unfinished job so failed final writes are retried. Updated `create_job` to advance `next_job_id` before writing to SQLite. Added exact-pinned `sqlx = "=0.8.6"` to `coordinator`'s `[dev-dependencies]` (already locked) and added 4 new tests in `coordinator/tests/coordinator.rs` using real SQLite `DEFERRABLE INITIALLY DEFERRED` foreign-key triggers. Updated `docs/TASK-04.md`.
+- **Test result:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -- --nocapture` all passed on the first run with zero warnings.
+  - `orbit-coordinator`: 13 passed, 0 failed (`coordinator.rs`), including `tick_keeps_deadline_on_write_error_and_continues_other_jobs`, `tick_retries_failed_final_write_on_unfinished_job`, `create_job_advances_next_job_id_before_write`, and `restart_recovery_mid_job_and_draft_ready_cancelled`.
+  - `orbit-core`: 14 unit tests + 10,000-case `proptest` passed (`commits=3812, late_uploads=10122, late_commits=1516, cancels=4787, task_failures=396, job_succeeded=1634, active_to_pending=19433, invalid_rejected=294118`).
+  - `orbit-montecarlo`: 1 passed.
+  - `orbit-sandbox`: 3 passed.
+  - `orbit-storage`: 2 unit tests + 5 integration tests + 50-run crash test passed (`runs=50, attempts=50, total_reported=696, total_saved=731, extra_unreported=35`).
+- **Decisions & limits:**
+  - Task 04 is now complete. As noted in Step 1, workers use HTTP/JSON for now (gRPC comes later), a lying worker is not yet detected, and traffic is not encrypted (trusted LAN only).
+  - Restart recovery intentionally abandons `UPLOADED` and `VERIFYING` attempts rather than guessing whether their bytes were fully verified; they free their blocks without counting as failures.
