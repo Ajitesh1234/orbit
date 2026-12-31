@@ -75,3 +75,17 @@
 - **Decisions & limits:**
   - Task 04 is now complete. As noted in Step 1, workers use HTTP/JSON for now (gRPC comes later), a lying worker is not yet detected, and traffic is not encrypted (trusted LAN only).
   - Restart recovery intentionally abandons `UPLOADED` and `VERIFYING` attempts rather than guessing whether their bytes were fully verified; they free their blocks without counting as failures.
+
+## 2026-12-31 — Task 05: `orbit-worker`, Review 1 kill test, and LAN README
+- **Change:** Added workspace member `worker` (`orbit-worker`) reusing locked pins (`hex`, `serde`, `serde_json`, `sha2`, `tokio`, plus dev-deps `axum`, `tempfile`, and workspace path deps). Added minimal HTTP/1.1 client (`worker/src/http.rs`), worker loop (`worker/src/lib.rs`: one block at a time, wasm download once per hash + SHA-256 verification, background heartbeat at server interval, `spawn_blocking` sandbox execution with fixed local limits `500M` fuel / `16 MiB` memory / `1 KiB` output, retry backoff up to `10 s` preserving the same hits value, bounded best-effort abandon on Ctrl+C/sandbox failure), and CLI (`worker/src/main.rs`: `--server`, `--name`, optional `--pause-ms`, `ORBIT_TOKEN`). Fixed `lease_work` in `coordinator/src/lib.rs` to skip jobs whose saved `wasm_sha256` differs from the loaded file. Added `job_with_mismatched_wasm_hash_is_never_leased` (`coordinator/tests/coordinator.rs`), `three_workers_finish_job_matching_run_block`, and `three_worker_processes_survive_killed_worker_mid_block` (`worker/tests/worker.rs`). Added LAN run commands for one coordinator and three workers (PowerShell and Bash) to `README.md`. Updated `docs/PROGRESS.md`.
+- **Test result:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -- --nocapture` all passed across all 6 crates with zero warnings.
+  - `orbit-worker`: 2 passed, 0 failed (`three_workers_finish_job_matching_run_block`, `three_worker_processes_survive_killed_worker_mid_block`).
+  - `orbit-coordinator`: 14 passed, 0 failed (including `job_with_mismatched_wasm_hash_is_never_leased`).
+  - `orbit-core`: 14 unit tests + 10,000-case `proptest` passed (`commits=3791, late_uploads=10088, late_commits=1467, cancels=4777, task_failures=415, job_succeeded=1565, active_to_pending=19178, invalid_rejected=291495`).
+  - `orbit-montecarlo`: 1 passed.
+  - `orbit-sandbox`: 3 passed.
+  - `orbit-storage`: 2 unit tests + 5 integration tests + 50-run crash test passed (`runs=50, attempts=50, total_reported=497, total_saved=519, extra_unreported=22`).
+- **Decisions & limits:**
+  - The Review 1 test spawns three real `orbit-worker` child processes, pauses the victim for 15 s, proves the victim holds a live attempt (`AttemptId(1)`) in SQLite before calling `kill()`, ticks the coordinator (2 s lease), and verifies the surviving two workers finish the 5-block job with the exact `run_block` sum and that `AttemptId(1)` ended `SUPERSEDED`.
+  - Fixed local sandbox limits cannot be raised remotely by the coordinator.
+  - **Unfinished tests from Task 05 (deferred by request):** dedicated automated tests for (1) wrong wasm hash refused by the worker, (2) Stop/Ctrl+C abandoning the current attempt and exiting within 2 s even when the server is unreachable, (3) worker surviving a coordinator restart mid-job, and (4) sandbox failure abandoning and waiting before leasing again.
