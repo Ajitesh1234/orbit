@@ -78,6 +78,7 @@ struct WorkerEntry {
     last_seen: Instant,
     current_job: Option<u64>,
     current_block: Option<u64>,
+    paused: bool,
 }
 
 struct CoordinatorInner {
@@ -126,12 +127,23 @@ pub struct WorkerStatusResponse {
     pub current_job: Option<u64>,
     pub current_block: Option<u64>,
     pub blocked: bool,
+    pub paused: bool,
 }
 
 /// Request body for `POST /work/lease`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseRequest {
     pub worker: String,
+}
+
+/// What a worker actually sends: the request, plus its pause state.
+#[derive(Deserialize)]
+struct LeaseBody {
+    #[serde(flatten)]
+    request: LeaseRequest,
+    /// Set when the owner's limits are holding the worker back.
+    #[serde(default)]
+    paused: bool,
 }
 
 /// Response body for `POST /work/lease`.
@@ -611,6 +623,7 @@ impl Coordinator {
                 current_job: entry.current_job,
                 current_block: entry.current_block,
                 blocked: inner.blocked.contains(name),
+                paused: entry.paused,
             })
             .collect()
     }
@@ -725,6 +738,26 @@ impl Coordinator {
     }
 
     /// Leases the lowest-ID `PENDING` task from the lowest-ID `RUNNING` job.
+    /// Records a worker that is alive but taking no work.
+    pub async fn mark_paused(&self, worker: &str, now: Instant) -> Result<(), CoordinatorError> {
+        if worker.trim().is_empty() {
+            return Err(CoordinatorError::BadRequest(
+                "worker name must not be empty".to_owned(),
+            ));
+        }
+        let mut inner = self.inner.lock().await;
+        inner.workers.insert(
+            worker.to_owned(),
+            WorkerEntry {
+                last_seen: now,
+                current_job: None,
+                current_block: None,
+                paused: true,
+            },
+        );
+        Ok(())
+    }
+
     pub async fn lease_work(
         &self,
         worker: &str,
@@ -771,11 +804,13 @@ impl Coordinator {
                     w.last_seen = now;
                     w.current_job = None;
                     w.current_block = None;
+                    w.paused = false;
                 })
                 .or_insert(WorkerEntry {
                     last_seen: now,
                     current_job: None,
                     current_block: None,
+                    paused: false,
                 });
             return Ok(None);
         };
@@ -809,6 +844,7 @@ impl Coordinator {
                 last_seen: now,
                 current_job: Some(job_id.0),
                 current_block: Some(block),
+                paused: false,
             },
         );
 
@@ -1317,8 +1353,13 @@ async fn handle_cancel_job(
 
 async fn handle_lease_work(
     AxumState(coordinator): AxumState<Coordinator>,
-    Json(req): Json<LeaseRequest>,
+    Json(body): Json<LeaseBody>,
 ) -> Result<Response, CoordinatorError> {
+    let req = body.request;
+    if body.paused {
+        coordinator.mark_paused(&req.worker, Instant::now()).await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     match coordinator.lease_work(&req.worker, Instant::now()).await? {
         Some(lease) => Ok((StatusCode::OK, Json(lease)).into_response()),
         None => Ok(StatusCode::NO_CONTENT.into_response()),

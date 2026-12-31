@@ -3,11 +3,20 @@ use std::time::Duration;
 use orbit_worker::{WorkerConfig, run_worker};
 use tokio::sync::watch;
 
+fn percent(flag: &str, value: Option<String>) -> Result<u8, String> {
+    value
+        .and_then(|v| v.parse().ok())
+        .filter(|p| (1..=100).contains(p))
+        .ok_or_else(|| format!("{flag} needs a number from 1 to 100"))
+}
+
 struct Args {
     server: String,
     name: String,
     pause_ms: u64,
     cheat: bool,
+    max_cpu: u8,
+    pause_when_busy: Option<u8>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -16,6 +25,8 @@ fn parse_args() -> Result<Args, String> {
     let mut name = None;
     let mut pause_ms = 0u64;
     let mut cheat = false;
+    let mut max_cpu = 100;
+    let mut pause_when_busy = None;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -40,6 +51,10 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|err| format!("invalid --pause-ms '{raw}': {err}"))?;
             }
             "--cheat" => cheat = true,
+            "--max-cpu" => max_cpu = percent("--max-cpu", args.next())?,
+            "--pause-when-busy" => {
+                pause_when_busy = Some(percent("--pause-when-busy", args.next())?);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -51,6 +66,8 @@ fn parse_args() -> Result<Args, String> {
         name,
         pause_ms,
         cheat,
+        max_cpu,
+        pause_when_busy,
     })
 }
 
@@ -61,7 +78,7 @@ async fn main() {
         Err(err) => {
             eprintln!("error: {err}");
             eprintln!(
-                "usage: orbit-worker --server http://IP:7000 --name NAME [--pause-ms N] [--cheat]"
+                "usage: orbit-worker --server http://IP:7000 --name NAME [--pause-ms N] [--cheat] [--max-cpu 1-100] [--pause-when-busy 1-100]"
             );
             std::process::exit(2);
         }
@@ -78,6 +95,8 @@ async fn main() {
     let mut config = WorkerConfig::new(args.server, args.name, token);
     config.pause = Duration::from_millis(args.pause_ms);
     config.cheat = args.cheat;
+    config.max_cpu = args.max_cpu;
+    config.pause_when_busy = args.pause_when_busy;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {

@@ -105,3 +105,7 @@ curl http://192.168.1.10:7000/jobs/1 \
 
 ## Catching a false result
 The coordinator recomputes 10% of results itself (`--audit-percent 0..100`). A worker caught lying is rejected and blocked until restart. Demo: run a coordinator with `--audit-percent 100` and one worker with `--cheat`.
+
+## Owner limits
+- `--max-cpu 30`: the worker rests between blocks to average about 30% of one CPU core.
+- `--pause-when-busy 50`: takes no work while other programs use over 50% of the laptop.

@@ -3,7 +3,11 @@
 
 pub mod http;
 
+pub mod limits;
+
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{HttpClient, HttpError};
@@ -42,6 +46,13 @@ pub struct WorkerConfig {
     pub limits: Limits,
     /// Demo only: send a false result so the check can be shown.
     pub cheat: bool,
+    /// Average share of one CPU core the worker may use (1 to 100).
+    pub max_cpu: u8,
+    /// Pause while other programs use more than this share of the machine.
+    pub pause_when_busy: Option<u8>,
+    pub sample_every: Duration,
+    /// Replaces the real CPU reading in tests.
+    pub cpu_probe: Option<fn() -> f32>,
 }
 
 impl WorkerConfig {
@@ -57,6 +68,10 @@ impl WorkerConfig {
             failure_wait: DEFAULT_FAILURE_WAIT,
             limits: DEFAULT_SANDBOX_LIMITS,
             cheat: false,
+            max_cpu: 100,
+            pause_when_busy: None,
+            sample_every: Duration::from_secs(1),
+            cpu_probe: None,
         }
     }
 }
@@ -88,6 +103,7 @@ impl From<HttpError> for WorkerError {
 #[derive(Debug, Serialize)]
 struct LeaseRequest<'a> {
     worker: &'a str,
+    paused: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -146,14 +162,39 @@ pub async fn run_worker(
 
     log_line(&config.name, format!("started (server {})", config.server));
 
+    let monitor = BusyMonitor::start(&config);
+    let mut was_paused = false;
+    let mut rest = Duration::ZERO;
+
     loop {
         if *shutdown.borrow() {
             log_line(&config.name, "stopped");
             return Ok(());
         }
 
+        // Rest after the last block, to stay within the CPU cap.
+        if !rest.is_zero() && sleep_or_shutdown(std::mem::take(&mut rest), &mut shutdown).await {
+            continue;
+        }
+        let paused = monitor.paused();
+        if paused != was_paused {
+            was_paused = paused;
+            let message = if paused {
+                "paused: waiting until the laptop is calm"
+            } else {
+                "resumed"
+            };
+            log_line(&config.name, message);
+        }
+        if paused {
+            // Tell the server, so the page can show it. No work is taken.
+            let _ = lease_once(&client, &config.name, true).await;
+            sleep_or_shutdown(config.idle_wait, &mut shutdown).await;
+            continue;
+        }
+
         // 1. Lease one block.
-        let lease = match lease_once(&client, &config.name).await {
+        let lease = match lease_once(&client, &config.name, false).await {
             Ok(Some(lease)) => {
                 if server_lost {
                     server_lost = false;
@@ -239,6 +280,7 @@ pub async fn run_worker(
             .await
         });
 
+        let started = std::time::Instant::now();
         let compute_outcome = run_pause_and_sandbox(
             &config,
             wasm,
@@ -248,6 +290,11 @@ pub async fn run_worker(
             &mut shutdown,
         )
         .await;
+
+        rest = limits::duty_sleep(
+            started.elapsed().saturating_sub(config.pause),
+            config.max_cpu,
+        );
 
         let hits = match compute_outcome {
             ComputeOutcome::Hits(hits) => hits,
@@ -350,9 +397,51 @@ enum SubmitOutcome {
     Shutdown,
 }
 
-async fn lease_once(client: &HttpClient, worker: &str) -> Result<Option<LeaseResponse>, String> {
+/// Watches the machine in the background and stops the watcher when dropped.
+struct BusyMonitor {
+    paused: Arc<AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BusyMonitor {
+    fn start(config: &WorkerConfig) -> Self {
+        let paused = Arc::new(AtomicBool::new(config.pause_when_busy.is_some()));
+        let task = config.pause_when_busy.map(|threshold| {
+            let (flag, probe, every) = (paused.clone(), config.cpu_probe, config.sample_every);
+            tokio::spawn(async move {
+                let mut gate = limits::BusyGate::new(threshold);
+                let mut machine = limits::OtherCpu::new();
+                machine.read();
+                loop {
+                    tokio::time::sleep(every).await;
+                    let load = probe.map_or_else(|| machine.read(), |fake| fake());
+                    flag.store(gate.paused(load), Ordering::Relaxed);
+                }
+            })
+        });
+        Self { paused, task }
+    }
+
+    fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for BusyMonitor {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+async fn lease_once(
+    client: &HttpClient,
+    worker: &str,
+    paused: bool,
+) -> Result<Option<LeaseResponse>, String> {
     let resp = client
-        .post_json("/work/lease", &LeaseRequest { worker })
+        .post_json("/work/lease", &LeaseRequest { worker, paused })
         .await
         .map_err(|err| err.to_string())?;
     match resp.status {

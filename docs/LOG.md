@@ -122,3 +122,7 @@
 - Added `--audit-percent` (default 10), worker blocking, demo `--cheat` flag.
 - Limits: below 100% a false result can slip through, including ones accepted before the liar is caught; blocking is by name, in memory only.
 - Tests: `coordinator/tests/audit.rs`.
+
+## 2026-12-31: owner limits
+- Added `--max-cpu`, `--pause-when-busy` and a Paused status.
+- Limits: the cap works by resting between blocks, so it is an average, not a hard limit. A block already started is finished. Battery is not checked. Not yet tried on Windows by the author.

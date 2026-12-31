@@ -454,7 +454,8 @@
           tr.appendChild(tdJob);
           tr.appendChild(tdBlock);
           const tdState = document.createElement("td");
-          tdState.textContent = w.blocked ? "BLOCKED: false result" : "OK";
+          tdState.textContent = w.blocked ? "BLOCKED: false result" : w.paused ? "PAUSED: owner busy" : "OK";
+          if (w.paused) tdState.style.color = "#fbbf24";
           if (w.blocked) tdState.style.color = "#f87171";
           tr.appendChild(tdState);
           workersBody.appendChild(tr);
