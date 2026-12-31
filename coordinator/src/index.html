@@ -191,6 +191,20 @@
       font-size: 0.92rem;
       padding: 8px 0;
     }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
@@ -230,6 +244,22 @@
       <h2>Latest Jobs (refreshes every 2 s)</h2>
       <div id="jobs-list" class="jobs"></div>
     </section>
+
+    <section class="panel">
+      <h2>Workers</h2>
+      <div id="workers-empty" class="empty"></div>
+      <table id="workers-table" hidden>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Last seen</th>
+            <th>Current job</th>
+            <th>Current block</th>
+          </tr>
+        </thead>
+        <tbody id="workers-body"></tbody>
+      </table>
+    </section>
   </main>
 
   <script>
@@ -244,6 +274,9 @@
       const blocksInput = document.getElementById("blocks-input");
       const banner = document.getElementById("status-banner");
       const jobsList = document.getElementById("jobs-list");
+      const workersEmpty = document.getElementById("workers-empty");
+      const workersTable = document.getElementById("workers-table");
+      const workersBody = document.getElementById("workers-body");
 
       function showMessage(text, kind) {
         banner.textContent = text;
@@ -394,18 +427,49 @@
         }
       }
 
+      function renderWorkers(workers) {
+        workersBody.textContent = "";
+        if (!Array.isArray(workers) || workers.length === 0) {
+          workersTable.hidden = true;
+          workersEmpty.textContent = currentToken
+            ? "No workers seen yet."
+            : "Enter your token to view workers.";
+          return;
+        }
+        workersEmpty.textContent = "";
+        workersTable.hidden = false;
+        for (const w of workers) {
+          const tr = document.createElement("tr");
+          const tdName = document.createElement("td");
+          tdName.textContent = String(w.name);
+          const tdSeen = document.createElement("td");
+          tdSeen.textContent = String(w.last_seen_secs) + " s ago";
+          const tdJob = document.createElement("td");
+          tdJob.textContent = w.current_job === null || w.current_job === undefined ? "-" : "#" + String(w.current_job);
+          const tdBlock = document.createElement("td");
+          tdBlock.textContent = w.current_block === null || w.current_block === undefined ? "-" : String(w.current_block);
+          tr.appendChild(tdName);
+          tr.appendChild(tdSeen);
+          tr.appendChild(tdJob);
+          tr.appendChild(tdBlock);
+          workersBody.appendChild(tr);
+        }
+      }
+
       async function refreshJobs() {
         if (!currentToken) {
           renderJobs([]);
+          renderWorkers([]);
           return;
         }
         try {
-          const jobs = await fetchJson("/jobs", {
-            method: "GET",
-            headers: authHeaders(false)
-          });
+          const [jobs, workers] = await Promise.all([
+            fetchJson("/jobs", { method: "GET", headers: authHeaders(false) }),
+            fetchJson("/workers", { method: "GET", headers: authHeaders(false) })
+          ]);
           clearMessage();
           renderJobs(jobs);
+          renderWorkers(workers);
         } catch (err) {
           showMessage(err.message || "Could not load jobs.", "error");
         }
@@ -436,6 +500,7 @@
         if (!currentToken) {
           showMessage("Please enter a token.", "error");
           renderJobs([]);
+          renderWorkers([]);
           return;
         }
         await refreshJobs();
@@ -467,6 +532,7 @@
       });
 
       renderJobs([]);
+      renderWorkers([]);
       refreshTimer = window.setInterval(refreshJobs, 2000);
       window.addEventListener("beforeunload", function () {
         if (refreshTimer !== null) {

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use orbit_coordinator::{
     Coordinator, CoordinatorConfig, CreateJobRequest, CreateJobResponse, HeartbeatResponse,
     JobStatusResponse, LeaseRequest, LeaseResponse, ResultRequest, ResultResponse,
+    WorkerStatusResponse,
 };
 use orbit_core::{AttemptId, AttemptState, Event, JobId, JobState, TaskId};
 use orbit_montecarlo::{SAMPLES_PER_BLOCK, run_block};
@@ -846,6 +847,7 @@ async fn auth_required_on_every_route_and_binary_refuses_without_token() {
     let srv = TestServer::start().await;
     let routes = [
         ("GET", "/jobs", None),
+        ("GET", "/workers", None),
         (
             "POST",
             "/jobs",
@@ -1449,6 +1451,7 @@ async fn index_is_public_and_get_jobs_requires_token_newest_first() {
     assert_eq!(status, 200);
     let html = String::from_utf8(body).unwrap();
     assert!(html.contains("Orbit Coordinator"));
+    assert!(html.contains("Workers"));
     assert!(html.contains("textContent"));
     assert!(!html.contains("innerHTML"));
     assert!(!html.contains("localStorage"));
@@ -1487,6 +1490,80 @@ async fn index_is_public_and_get_jobs_requires_token_newest_first() {
     assert_eq!(jobs[0].hits, single.hits);
     assert_eq!(jobs[0].samples, single.samples);
     assert_eq!(jobs[0].pi, single.pi);
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn workers_endpoint_tracks_seen_job_and_block() {
+    let srv = TestServer::start().await;
+
+    let (status, _) = srv.request("GET", "/workers", None, None).await;
+    assert_eq!(status, 401);
+
+    let (status, body) = srv.get("/workers").await;
+    assert_eq!(status, 200);
+    let empty: Vec<WorkerStatusResponse> = serde_json::from_slice(&body).unwrap();
+    assert!(empty.is_empty());
+
+    let (status, body) = srv
+        .post_json("/jobs", &CreateJobRequest { seed: 7, blocks: 1 })
+        .await;
+    assert_eq!(status, 201);
+    let created: CreateJobResponse = serde_json::from_slice(&body).unwrap();
+
+    // Leasing records the worker with its current job and block.
+    let (status, body) = srv
+        .post_json(
+            "/work/lease",
+            &LeaseRequest {
+                worker: "laptop-1".to_owned(),
+            },
+        )
+        .await;
+    assert_eq!(status, 200);
+    let lease: LeaseResponse = serde_json::from_slice(&body).unwrap();
+
+    let (status, body) = srv.get("/workers").await;
+    assert_eq!(status, 200);
+    let workers: Vec<WorkerStatusResponse> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].name, "laptop-1");
+    assert_eq!(workers[0].current_job, Some(created.job_id));
+    assert_eq!(workers[0].current_block, Some(0));
+
+    // Heartbeat updates last_seen_secs while keeping job/block.
+    let t0 = Instant::now();
+    srv.coordinator
+        .heartbeat(JobId(lease.job_id), AttemptId(lease.attempt_id), t0)
+        .await
+        .unwrap();
+    let seen_later = srv
+        .coordinator
+        .list_workers(t0 + Duration::from_secs(3))
+        .await;
+    assert_eq!(seen_later[0].last_seen_secs, 3);
+    assert_eq!(seen_later[0].current_job, Some(created.job_id));
+    assert_eq!(seen_later[0].current_block, Some(0));
+
+    // Submitting result clears current_job and current_block.
+    let (status, _) = srv
+        .post_json(
+            &format!("/work/{}/{}/result", lease.job_id, lease.attempt_id),
+            &ResultRequest {
+                hits: run_block(7, 0),
+            },
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    let (status, body) = srv.get("/workers").await;
+    assert_eq!(status, 200);
+    let after: Vec<WorkerStatusResponse> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].name, "laptop-1");
+    assert_eq!(after[0].current_job, None);
+    assert_eq!(after[0].current_block, None);
 
     srv.stop().await;
 }

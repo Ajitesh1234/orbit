@@ -69,9 +69,17 @@ struct JobEntry {
     next_attempt_id: u64,
 }
 
+struct WorkerEntry {
+    last_seen: Instant,
+    current_job: Option<u64>,
+    current_block: Option<u64>,
+}
+
 struct CoordinatorInner {
     jobs: BTreeMap<JobId, JobEntry>,
     deadlines: BTreeMap<(JobId, AttemptId), Instant>,
+    workers: BTreeMap<String, WorkerEntry>,
+    attempt_workers: BTreeMap<(JobId, AttemptId), String>,
     next_job_id: u64,
 }
 
@@ -101,6 +109,15 @@ pub struct JobStatusResponse {
     pub samples: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi: Option<f64>,
+}
+
+/// Response body item for `GET /workers`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerStatusResponse {
+    pub name: String,
+    pub last_seen_secs: u64,
+    pub current_job: Option<u64>,
+    pub current_block: Option<u64>,
 }
 
 /// Request body for `POST /work/lease`.
@@ -304,6 +321,8 @@ impl Coordinator {
             inner: Arc::new(Mutex::new(CoordinatorInner {
                 jobs,
                 deadlines,
+                workers: BTreeMap::new(),
+                attempt_workers: BTreeMap::new(),
                 next_job_id,
             })),
             store,
@@ -334,6 +353,7 @@ impl Coordinator {
             .route("/jobs", post(handle_create_job).get(handle_list_jobs))
             .route("/jobs/{id}", get(handle_get_job))
             .route("/jobs/{id}/cancel", post(handle_cancel_job))
+            .route("/workers", get(handle_list_workers))
             .route("/work/lease", post(handle_lease_work))
             .route("/work/{job}/{attempt}/heartbeat", post(handle_heartbeat))
             .route("/work/{job}/{attempt}/result", post(handle_submit_result))
@@ -419,6 +439,7 @@ impl Coordinator {
                 Some(event) => match apply_event_or_reload(&mut entry.handle, event).await {
                     Ok(()) => {
                         inner.deadlines.remove(&(job_id, attempt_id));
+                        clear_attempt_worker(&mut inner, job_id, attempt_id);
                     }
                     Err(err) => {
                         if first_err.is_none() {
@@ -428,6 +449,7 @@ impl Coordinator {
                 },
                 None => {
                     inner.deadlines.remove(&(job_id, attempt_id));
+                    clear_attempt_worker(&mut inner, job_id, attempt_id);
                 }
             }
         }
@@ -511,6 +533,21 @@ impl Coordinator {
             .get(&job_id)
             .ok_or_else(|| CoordinatorError::NotFound(format!("job {}", job_id.0)))?;
         self.build_job_status(job_id, entry).await
+    }
+
+    /// Returns known workers seen since start-up (kept in memory only).
+    pub async fn list_workers(&self, now: Instant) -> Vec<WorkerStatusResponse> {
+        let inner = self.inner.lock().await;
+        inner
+            .workers
+            .iter()
+            .map(|(name, entry)| WorkerStatusResponse {
+                name: name.clone(),
+                last_seen_secs: now.saturating_duration_since(entry.last_seen).as_secs(),
+                current_job: entry.current_job,
+                current_block: entry.current_block,
+            })
+            .collect()
     }
 
     /// Returns the latest 20 jobs, newest first, with the same fields as `get_job`.
@@ -617,6 +654,7 @@ impl Coordinator {
             }
 
             inner.deadlines.retain(|&(jid, _), _| jid != job_id);
+            clear_job_workers(&mut inner, job_id);
         }
         self.get_job(job_id).await
     }
@@ -655,6 +693,19 @@ impl Coordinator {
         });
 
         let Some((job_id, task_id)) = selected else {
+            inner
+                .workers
+                .entry(worker.to_owned())
+                .and_modify(|w| {
+                    w.last_seen = now;
+                    w.current_job = None;
+                    w.current_block = None;
+                })
+                .or_insert(WorkerEntry {
+                    last_seen: now,
+                    current_job: None,
+                    current_block: None,
+                });
             return Ok(None);
         };
 
@@ -674,16 +725,28 @@ impl Coordinator {
             (attempt_id, seed)
         };
 
+        let block = task_id.0 - 1;
         inner
             .deadlines
             .insert((job_id, attempt_id), now + self.config.lease_duration);
+        inner
+            .attempt_workers
+            .insert((job_id, attempt_id), worker.to_owned());
+        inner.workers.insert(
+            worker.to_owned(),
+            WorkerEntry {
+                last_seen: now,
+                current_job: Some(job_id.0),
+                current_block: Some(block),
+            },
+        );
 
         Ok(Some(LeaseResponse {
             job_id: job_id.0,
             task_id: task_id.0,
             attempt_id: attempt_id.0,
             seed,
-            block: task_id.0 - 1,
+            block,
             wasm_sha256: self.wasm_sha256.to_string(),
             lease_secs: self.config.lease_duration.as_secs(),
             heartbeat_secs: self.config.heartbeat_interval.as_secs(),
@@ -719,6 +782,8 @@ impl Coordinator {
 
         if entry.handle.state().job() != JobState::Running || !attempt_state.is_live() {
             inner.deadlines.remove(&(job_id, attempt_id));
+            touch_attempt_worker(&mut inner, job_id, attempt_id, now);
+            clear_attempt_worker(&mut inner, job_id, attempt_id);
             return Err(CoordinatorError::Gone(format!(
                 "attempt {} is no longer live ({attempt_state})",
                 attempt_id.0
@@ -732,6 +797,7 @@ impl Coordinator {
         inner
             .deadlines
             .insert((job_id, attempt_id), now + self.config.lease_duration);
+        touch_attempt_worker(&mut inner, job_id, attempt_id, now);
 
         Ok(HeartbeatResponse {
             lease_secs: self.config.lease_duration.as_secs(),
@@ -763,6 +829,7 @@ impl Coordinator {
         match attempt.state() {
             AttemptState::Abandoned => {
                 inner.deadlines.remove(&(job_id, attempt_id));
+                clear_attempt_worker(&mut inner, job_id, attempt_id);
                 return Ok(AbandonResponse {
                     status: "abandoned".to_owned(),
                 });
@@ -782,6 +849,7 @@ impl Coordinator {
                 apply_event_or_reload(&mut entry.handle, Event::AbandonAttempt { attempt_id })
                     .await?;
                 inner.deadlines.remove(&(job_id, attempt_id));
+                clear_attempt_worker(&mut inner, job_id, attempt_id);
             }
         }
 
@@ -948,7 +1016,14 @@ impl Coordinator {
         };
         for key in task_attempts {
             inner.deadlines.remove(&key);
+            clear_attempt_worker(&mut inner, key.0, key.1);
         }
+        if let Some(worker_name) = inner.attempt_workers.get(&(job_id, attempt_id)).cloned()
+            && let Some(worker) = inner.workers.get_mut(&worker_name)
+        {
+            worker.last_seen = now;
+        }
+        clear_attempt_worker(&mut inner, job_id, attempt_id);
 
         run_post_change_checks_for_job(&mut inner, job_id).await?;
 
@@ -1069,6 +1144,12 @@ async fn handle_list_jobs(
     Ok(Json(coordinator.list_jobs().await?))
 }
 
+async fn handle_list_workers(
+    AxumState(coordinator): AxumState<Coordinator>,
+) -> Json<Vec<WorkerStatusResponse>> {
+    Json(coordinator.list_workers(Instant::now()).await)
+}
+
 async fn handle_create_job(
     AxumState(coordinator): AxumState<Coordinator>,
     Json(req): Json<CreateJobRequest>,
@@ -1152,6 +1233,41 @@ async fn handle_get_wasm(
         HeaderValue::from_static("application/wasm"),
     );
     response
+}
+
+fn touch_attempt_worker(
+    inner: &mut CoordinatorInner,
+    job_id: JobId,
+    attempt_id: AttemptId,
+    now: Instant,
+) {
+    if let Some(name) = inner.attempt_workers.get(&(job_id, attempt_id)).cloned()
+        && let Some(worker) = inner.workers.get_mut(&name)
+    {
+        worker.last_seen = now;
+    }
+}
+
+fn clear_attempt_worker(inner: &mut CoordinatorInner, job_id: JobId, attempt_id: AttemptId) {
+    if let Some(name) = inner.attempt_workers.remove(&(job_id, attempt_id))
+        && let Some(worker) = inner.workers.get_mut(&name)
+        && worker.current_job == Some(job_id.0)
+    {
+        worker.current_job = None;
+        worker.current_block = None;
+    }
+}
+
+fn clear_job_workers(inner: &mut CoordinatorInner, job_id: JobId) {
+    let keys: Vec<(JobId, AttemptId)> = inner
+        .attempt_workers
+        .keys()
+        .copied()
+        .filter(|&(jid, _)| jid == job_id)
+        .collect();
+    for key in keys {
+        clear_attempt_worker(inner, key.0, key.1);
+    }
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {

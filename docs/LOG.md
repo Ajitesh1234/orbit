@@ -103,3 +103,17 @@
   - Only `GET /` is mounted outside the bearer-token middleware; all other routes (including `GET /jobs`) remain protected.
   - Token is stored solely in a JavaScript variable (`currentToken`), never in `localStorage`, `sessionStorage`, or cookies, and cleared on `beforeunload`.
   - **Unfinished (Part B — only if asked):** `GET /workers` and the live workers table on the page. Also, the deferred Task 05 tests remain unimplemented.
+
+## 2026-12-31 — Task 06 Part B: `GET /workers` and workers table
+- **Change:** Added in-memory worker tracking (`workers` and `attempt_workers` maps in `CoordinatorInner`) returning `WorkerStatusResponse { name, last_seen_secs, current_job, current_block }` on protected `GET /workers`. Updated worker state on lease, heartbeat, result submission, abandon, job cancel, and `tick`. Added a minimal Workers table to `coordinator/src/index.html` rendered strictly with `textContent` and refreshed with `/jobs` every 2 s. Added `GET /workers` to `auth_required_on_every_route_and_binary_refuses_without_token` and added `workers_endpoint_tracks_seen_job_and_block` in `coordinator/tests/coordinator.rs`.
+- **Test result:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -- --nocapture` all passed on the first run across all 6 crates with zero warnings.
+  - `orbit-coordinator`: 16 passed, 0 failed (including `workers_endpoint_tracks_seen_job_and_block`).
+  - `orbit-worker`: 1 unit test + 2 integration tests passed.
+  - `orbit-core`: 14 unit tests + 10,000-case `proptest` passed (`commits=3713, late_uploads=9696, late_commits=1399, cancels=4780, task_failures=395, job_succeeded=1597, active_to_pending=19486, invalid_rejected=291452`).
+  - `orbit-montecarlo`: 1 passed.
+  - `orbit-sandbox`: 3 passed.
+  - `orbit-storage`: 2 unit tests + 5 integration tests + 50-run crash test passed (`runs=50, attempts=50, total_reported=414, total_saved=444, extra_unreported=30`).
+- **Decisions & limits:**
+  - Worker presence is kept strictly in memory (cleared on coordinator restart), as specified.
+  - `GET /workers` is protected by `ORBIT_TOKEN`; only `GET /` stays public.
+  - Deferred Task 05 tests remain unimplemented.
