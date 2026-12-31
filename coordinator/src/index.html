@@ -255,6 +255,7 @@
             <th>Last seen</th>
             <th>Current job</th>
             <th>Current block</th>
+            <th>Status</th>
           </tr>
         </thead>
         <tbody id="workers-body"></tbody>
@@ -452,6 +453,10 @@
           tr.appendChild(tdSeen);
           tr.appendChild(tdJob);
           tr.appendChild(tdBlock);
+          const tdState = document.createElement("td");
+          tdState.textContent = w.blocked ? "BLOCKED: false result" : "OK";
+          if (w.blocked) tdState.style.color = "#f87171";
+          tr.appendChild(tdState);
           workersBody.appendChild(tr);
         }
       }

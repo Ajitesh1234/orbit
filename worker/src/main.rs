@@ -7,6 +7,7 @@ struct Args {
     server: String,
     name: String,
     pause_ms: u64,
+    cheat: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -14,6 +15,7 @@ fn parse_args() -> Result<Args, String> {
     let mut server = None;
     let mut name = None;
     let mut pause_ms = 0u64;
+    let mut cheat = false;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -37,6 +39,7 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<u64>()
                     .map_err(|err| format!("invalid --pause-ms '{raw}': {err}"))?;
             }
+            "--cheat" => cheat = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -47,6 +50,7 @@ fn parse_args() -> Result<Args, String> {
         server,
         name,
         pause_ms,
+        cheat,
     })
 }
 
@@ -56,7 +60,9 @@ async fn main() {
         Ok(args) => args,
         Err(err) => {
             eprintln!("error: {err}");
-            eprintln!("usage: orbit-worker --server http://IP:7000 --name NAME [--pause-ms N]");
+            eprintln!(
+                "usage: orbit-worker --server http://IP:7000 --name NAME [--pause-ms N] [--cheat]"
+            );
             std::process::exit(2);
         }
     };
@@ -71,6 +77,7 @@ async fn main() {
 
     let mut config = WorkerConfig::new(args.server, args.name, token);
     config.pause = Duration::from_millis(args.pause_ms);
+    config.cheat = args.cheat;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {

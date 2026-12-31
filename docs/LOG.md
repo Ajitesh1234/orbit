@@ -117,3 +117,8 @@
   - Worker presence is kept strictly in memory (cleared on coordinator restart), as specified.
   - `GET /workers` is protected by `ORBIT_TOKEN`; only `GET /` stays public.
   - Deferred Task 05 tests remain unimplemented.
+
+## 2026-12-31: result spot checks
+- Added `--audit-percent` (default 10), worker blocking, demo `--cheat` flag.
+- Limits: below 100% a false result can slip through, including ones accepted before the liar is caught; blocking is by name, in memory only.
+- Tests: `coordinator/tests/audit.rs`.

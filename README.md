@@ -102,3 +102,6 @@ curl http://192.168.1.10:7000/jobs/1 \
 - Allow TCP port `7000` through the coordinator laptop's firewall on the local network.
 - Press `Ctrl+C` on a worker to abandon its current block immediately and exit.
 - Stop and restart the coordinator on the same `--db` file to test crash recovery.
+
+## Catching a false result
+The coordinator recomputes 10% of results itself (`--audit-percent 0..100`). A worker caught lying is rejected and blocked until restart. Demo: run a coordinator with `--audit-percent 100` and one worker with `--cheat`.

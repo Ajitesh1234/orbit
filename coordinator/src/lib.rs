@@ -1,6 +1,7 @@
 //! HTTP/JSON coordinator over `orbit-storage` and `orbit-core`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ use orbit_core::{
     AttemptId, AttemptState, Event, JobId, JobState, MAX_ATTEMPTS_PER_TASK, ResultDigest, TaskId,
     TaskState,
 };
+use orbit_sandbox::Limits;
 use orbit_storage::{EventStore, JobHandle, JobSettings, StorageError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -61,6 +63,9 @@ pub struct Coordinator {
     wasm_bytes: Arc<[u8]>,
     wasm_sha256: Arc<str>,
     config: CoordinatorConfig,
+    audit_percent: u8,
+    /// Random per run, so workers cannot predict which blocks are checked.
+    audit_picker: RandomState,
 }
 
 struct JobEntry {
@@ -81,6 +86,8 @@ struct CoordinatorInner {
     workers: BTreeMap<String, WorkerEntry>,
     attempt_workers: BTreeMap<(JobId, AttemptId), String>,
     next_job_id: u64,
+    /// Workers caught sending a false result (kept in memory only).
+    blocked: BTreeSet<String>,
 }
 
 /// Request body for `POST /jobs`.
@@ -118,6 +125,7 @@ pub struct WorkerStatusResponse {
     pub last_seen_secs: u64,
     pub current_job: Option<u64>,
     pub current_block: Option<u64>,
+    pub blocked: bool,
 }
 
 /// Request body for `POST /work/lease`.
@@ -324,12 +332,15 @@ impl Coordinator {
                 workers: BTreeMap::new(),
                 attempt_workers: BTreeMap::new(),
                 next_job_id,
+                blocked: BTreeSet::new(),
             })),
             store,
             token: Arc::from(token),
             wasm_bytes: Arc::from(wasm_bytes),
             wasm_sha256: Arc::from(wasm_sha256),
             config,
+            audit_percent: 0,
+            audit_picker: RandomState::new(),
         };
 
         coordinator.run_post_change_checks_all().await?;
@@ -337,6 +348,59 @@ impl Coordinator {
     }
 
     /// Returns the lowercase hex SHA-256 of the loaded Monte Carlo `.wasm` file.
+    /// Percentage of results the coordinator recomputes itself (0 = off).
+    pub fn with_audit_percent(mut self, percent: u8) -> Self {
+        self.audit_percent = percent.min(100);
+        self
+    }
+
+    /// The true value of a block, if this result was picked for checking.
+    async fn audit_value(
+        &self,
+        job_id: JobId,
+        attempt_id: AttemptId,
+    ) -> Result<Option<u64>, CoordinatorError> {
+        let roll = self.audit_picker.hash_one((job_id.0, attempt_id.0)) % 100;
+        if roll >= u64::from(self.audit_percent) {
+            return Ok(None);
+        }
+        let input = {
+            let inner = self.inner.lock().await;
+            let Some(entry) = inner.jobs.get(&job_id) else {
+                return Ok(None);
+            };
+            let Some(attempt) = entry.handle.state().attempt(attempt_id) else {
+                return Ok(None);
+            };
+            if !attempt.state().is_open() {
+                return Ok(None);
+            }
+            if entry.settings.wasm_sha256.as_str() != &*self.wasm_sha256 {
+                return Err(CoordinatorError::Conflict(
+                    "job uses a different computing file".to_owned(),
+                ));
+            }
+            let block = attempt.task_id().0 - 1;
+            [entry.settings.seed.to_le_bytes(), block.to_le_bytes()].concat()
+        };
+        // Recompute outside the lock so heartbeats are not held up.
+        let wasm = self.wasm_bytes.clone();
+        let limits = Limits {
+            fuel: 500_000_000,
+            memory_bytes: 16 << 20,
+            output_bytes: 1 << 10,
+        };
+        let output = tokio::task::spawn_blocking(move || orbit_sandbox::run(&wasm, &input, limits))
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?
+            .map_err(|err| std::io::Error::other(format!("check failed: {err:?}")))?;
+        let bytes = output
+            .bytes
+            .try_into()
+            .map_err(|_| std::io::Error::other("check returned the wrong size"))?;
+        Ok(Some(u64::from_le_bytes(bytes)))
+    }
+
     pub fn wasm_sha256(&self) -> &str {
         &self.wasm_sha256
     }
@@ -546,6 +610,7 @@ impl Coordinator {
                 last_seen_secs: now.saturating_duration_since(entry.last_seen).as_secs(),
                 current_job: entry.current_job,
                 current_block: entry.current_block,
+                blocked: inner.blocked.contains(name),
             })
             .collect()
     }
@@ -672,6 +737,12 @@ impl Coordinator {
         }
 
         let mut inner = self.inner.lock().await;
+        if inner.blocked.contains(worker) {
+            if let Some(w) = inner.workers.get_mut(worker) {
+                w.last_seen = now;
+            }
+            return Ok(None);
+        }
         let selected = inner.jobs.iter().find_map(|(&job_id, entry)| {
             if entry.handle.state().job() != JobState::Running {
                 return None;
@@ -881,6 +952,7 @@ impl Coordinator {
         let digest_bytes = sha256_bytes(&bytes);
         let sha256 = hex::encode(digest_bytes);
         let digest = ResultDigest(digest_bytes);
+        let expected = self.audit_value(job_id, attempt_id).await?;
 
         let mut inner = self.inner.lock().await;
         let (job_state, attempt_state, task_id, task_state) = {
@@ -946,6 +1018,13 @@ impl Coordinator {
                 "task {} is already committed",
                 task_id.0
             )));
+        }
+
+        if expected.is_some_and(|value| value != hits) {
+            reject_and_block(&mut inner, job_id, attempt_id, now).await?;
+            return Err(CoordinatorError::Conflict(
+                "result failed the check; this worker is blocked".to_owned(),
+            ));
         }
 
         // Save exact result bytes BEFORE any state transition.
@@ -1041,6 +1120,67 @@ impl Coordinator {
         }
         Ok(())
     }
+}
+
+/// Rejects a false result and takes back the worker's other blocks.
+async fn reject_and_block(
+    inner: &mut CoordinatorInner,
+    job_id: JobId,
+    attempt_id: AttemptId,
+    now: Instant,
+) -> Result<(), CoordinatorError> {
+    // The deadline lets tick() clean up if a write fails part-way.
+    inner.deadlines.insert((job_id, attempt_id), now);
+    let entry = inner.jobs.get_mut(&job_id).expect("job exists");
+    for event in [
+        Event::StartAttempt { attempt_id },
+        Event::UploadAttempt { attempt_id },
+        Event::StartVerifyingAttempt { attempt_id },
+        Event::RejectAttempt { attempt_id },
+    ] {
+        let state = entry.handle.state().attempt(attempt_id).map(|a| a.state());
+        let applies = match event {
+            Event::StartAttempt { .. } => state == Some(AttemptState::Leased),
+            Event::UploadAttempt { .. } => {
+                matches!(state, Some(AttemptState::Running | AttemptState::Expired))
+            }
+            Event::StartVerifyingAttempt { .. } => state == Some(AttemptState::Uploaded),
+            _ => state == Some(AttemptState::Verifying),
+        };
+        if applies {
+            apply_event_or_reload(&mut entry.handle, event).await?;
+        }
+    }
+    inner.deadlines.remove(&(job_id, attempt_id));
+
+    // After a restart the name is unknown: the result is still rejected.
+    if let Some(name) = inner.attempt_workers.get(&(job_id, attempt_id)).cloned() {
+        inner.blocked.insert(name.clone());
+        let theirs: Vec<(JobId, AttemptId)> = inner
+            .attempt_workers
+            .iter()
+            .filter(|&(&key, owner)| owner == &name && key != (job_id, attempt_id))
+            .map(|(&key, _)| key)
+            .collect();
+        for (job, attempt) in theirs {
+            let entry = inner.jobs.get_mut(&job).expect("job exists");
+            let open = entry
+                .handle
+                .state()
+                .attempt(attempt)
+                .is_some_and(|a| a.state().is_open());
+            if open {
+                let event = Event::AbandonAttempt {
+                    attempt_id: attempt,
+                };
+                apply_event_or_reload(&mut entry.handle, event).await?;
+            }
+            inner.deadlines.remove(&(job, attempt));
+            clear_attempt_worker(inner, job, attempt);
+        }
+    }
+    clear_attempt_worker(inner, job_id, attempt_id);
+    run_post_change_checks_for_job(inner, job_id).await
 }
 
 async fn apply_event_or_reload(

@@ -10,6 +10,7 @@ struct Args {
     db: PathBuf,
     wasm: PathBuf,
     listen: SocketAddr,
+    audit_percent: u8,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -17,6 +18,7 @@ fn parse_args() -> Result<Args, String> {
     let mut db = None;
     let mut wasm = None;
     let mut listen = DEFAULT_LISTEN.to_owned();
+    let mut audit_percent = 10u8;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -37,6 +39,13 @@ fn parse_args() -> Result<Args, String> {
                     .next()
                     .ok_or_else(|| "missing value for --listen".to_owned())?;
             }
+            "--audit-percent" => {
+                audit_percent = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&p| p <= 100)
+                    .ok_or_else(|| "--audit-percent needs 0 to 100".to_owned())?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -47,7 +56,12 @@ fn parse_args() -> Result<Args, String> {
         .parse()
         .map_err(|err| format!("invalid --listen address '{listen}': {err}"))?;
 
-    Ok(Args { db, wasm, listen })
+    Ok(Args {
+        db,
+        wasm,
+        listen,
+        audit_percent,
+    })
 }
 
 #[tokio::main]
@@ -56,7 +70,9 @@ async fn main() {
         Ok(args) => args,
         Err(err) => {
             eprintln!("error: {err}");
-            eprintln!("usage: orbit-coordinator --db <PATH> --wasm <PATH> [--listen <ADDR>]");
+            eprintln!(
+                "usage: orbit-coordinator --db <PATH> --wasm <PATH> [--listen <ADDR>] [--audit-percent N]"
+            );
             std::process::exit(2);
         }
     };
@@ -82,7 +98,7 @@ async fn main() {
 
     let coordinator =
         match Coordinator::open(&args.db, wasm_bytes, token, CoordinatorConfig::default()).await {
-            Ok(coordinator) => coordinator,
+            Ok(coordinator) => coordinator.with_audit_percent(args.audit_percent),
             Err(err) => {
                 eprintln!("error: failed to start coordinator: {err}");
                 std::process::exit(1);

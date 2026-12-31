@@ -40,6 +40,8 @@ pub struct WorkerConfig {
     pub max_backoff: Duration,
     pub failure_wait: Duration,
     pub limits: Limits,
+    /// Demo only: send a false result so the check can be shown.
+    pub cheat: bool,
 }
 
 impl WorkerConfig {
@@ -54,6 +56,7 @@ impl WorkerConfig {
             max_backoff: DEFAULT_MAX_BACKOFF,
             failure_wait: DEFAULT_FAILURE_WAIT,
             limits: DEFAULT_SANDBOX_LIMITS,
+            cheat: false,
         }
     }
 }
@@ -292,6 +295,8 @@ pub async fn run_worker(
                 return Ok(());
             }
         };
+
+        let hits = if config.cheat { hits ^ 1 } else { hits };
 
         // 4. Submit hits (keep retrying the same value if server is unreachable).
         let submit_result = submit_with_retry(
