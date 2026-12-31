@@ -4,7 +4,7 @@
 pub mod http;
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{HttpClient, HttpError};
 use orbit_sandbox::Limits;
@@ -139,31 +139,55 @@ pub async fn run_worker(
     let client = HttpClient::new(&config.server, config.token.clone(), config.request_timeout)?;
     let mut wasm_cache: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut backoff = Duration::from_secs(1);
+    let mut server_lost = false;
+
+    log_line(&config.name, format!("started (server {})", config.server));
 
     loop {
         if *shutdown.borrow() {
+            log_line(&config.name, "stopped");
             return Ok(());
         }
 
         // 1. Lease one block.
         let lease = match lease_once(&client, &config.name).await {
             Ok(Some(lease)) => {
+                if server_lost {
+                    server_lost = false;
+                    log_line(&config.name, "reconnected to server");
+                }
                 backoff = Duration::from_secs(1);
+                log_line(
+                    &config.name,
+                    format!(
+                        "got block {} (job {} task {} attempt {})",
+                        lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                    ),
+                );
                 lease
             }
             Ok(None) => {
+                if server_lost {
+                    server_lost = false;
+                    log_line(&config.name, "reconnected to server");
+                }
                 backoff = Duration::from_secs(1);
                 if sleep_or_shutdown(config.idle_wait, &mut shutdown).await {
+                    log_line(&config.name, "stopped");
                     return Ok(());
                 }
                 continue;
             }
             Err(err) => {
-                eprintln!(
-                    "[{}] lease error: {err}; retrying in {backoff:?}",
-                    config.name
-                );
+                if !server_lost {
+                    server_lost = true;
+                    log_line(
+                        &config.name,
+                        format!("lost server ({err}); retrying in {backoff:?}"),
+                    );
+                }
                 if sleep_or_shutdown(backoff, &mut shutdown).await {
+                    log_line(&config.name, "stopped");
                     return Ok(());
                 }
                 backoff = next_backoff(backoff, config.max_backoff);
@@ -175,12 +199,16 @@ pub async fn run_worker(
         let wasm = match ensure_wasm(&client, &mut wasm_cache, &lease.wasm_sha256).await {
             Ok(bytes) => bytes,
             Err(msg) => {
-                eprintln!(
-                    "[{}] refusing job {} task {} attempt {}: {msg}",
-                    config.name, lease.job_id, lease.task_id, lease.attempt_id
+                log_line(
+                    &config.name,
+                    format!(
+                        "abandoned block {} (job {} task {} attempt {}): {msg}",
+                        lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                    ),
                 );
                 abandon_best_effort(&client, lease.job_id, lease.attempt_id).await;
                 if sleep_or_shutdown(config.failure_wait, &mut shutdown).await {
+                    log_line(&config.name, "stopped");
                     return Ok(());
                 }
                 continue;
@@ -221,22 +249,29 @@ pub async fn run_worker(
         let hits = match compute_outcome {
             ComputeOutcome::Hits(hits) => hits,
             ComputeOutcome::Failed(msg) => {
-                eprintln!(
-                    "[{}] sandbox failed on job {} task {} attempt {}: {msg}",
-                    config.name, lease.job_id, lease.task_id, lease.attempt_id
+                log_line(
+                    &config.name,
+                    format!(
+                        "abandoned block {} (job {} task {} attempt {}): sandbox failed ({msg})",
+                        lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                    ),
                 );
                 let _ = hb_stop_tx.send(());
                 let _ = hb_task.await;
                 abandon_best_effort(&client, lease.job_id, lease.attempt_id).await;
                 if sleep_or_shutdown(config.failure_wait, &mut shutdown).await {
+                    log_line(&config.name, "stopped");
                     return Ok(());
                 }
                 continue;
             }
             ComputeOutcome::Dropped => {
-                eprintln!(
-                    "[{}] server stopped job {} task {} attempt {}; dropping block",
-                    config.name, lease.job_id, lease.task_id, lease.attempt_id
+                log_line(
+                    &config.name,
+                    format!(
+                        "dropped block {} (job {} task {} attempt {}): server returned 410",
+                        lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                    ),
                 );
                 let _ = hb_stop_tx.send(());
                 let _ = hb_task.await;
@@ -245,7 +280,15 @@ pub async fn run_worker(
             ComputeOutcome::Shutdown => {
                 let _ = hb_stop_tx.send(());
                 let _ = hb_task.await;
+                log_line(
+                    &config.name,
+                    format!(
+                        "abandoned block {} (job {} task {} attempt {}): stop requested",
+                        lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                    ),
+                );
                 abandon_best_effort(&client, lease.job_id, lease.attempt_id).await;
+                log_line(&config.name, "stopped");
                 return Ok(());
             }
         };
@@ -256,8 +299,10 @@ pub async fn run_worker(
             &config.name,
             lease.job_id,
             lease.attempt_id,
+            lease.block,
             hits,
             config.max_backoff,
+            &mut server_lost,
             gone_rx,
             &mut shutdown,
         )
@@ -266,9 +311,29 @@ pub async fn run_worker(
         let _ = hb_stop_tx.send(());
         let _ = hb_task.await;
 
-        if submit_result == SubmitOutcome::Shutdown {
-            abandon_best_effort(&client, lease.job_id, lease.attempt_id).await;
-            return Ok(());
+        match submit_result {
+            SubmitOutcome::Accepted => {
+                log_line(
+                    &config.name,
+                    format!(
+                        "finished block {} (job {} task {} attempt {} hits {hits})",
+                        lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                    ),
+                );
+            }
+            SubmitOutcome::Dropped => {}
+            SubmitOutcome::Shutdown => {
+                log_line(
+                    &config.name,
+                    format!(
+                        "abandoned block {} (job {} task {} attempt {}): stop requested",
+                        lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                    ),
+                );
+                abandon_best_effort(&client, lease.job_id, lease.attempt_id).await;
+                log_line(&config.name, "stopped");
+                return Ok(());
+            }
         }
     }
 }
@@ -349,10 +414,21 @@ async fn heartbeat_loop(
                     }
                     Ok(resp) if resp.status == 200 => {}
                     Ok(resp) => {
-                        eprintln!("[{name}] heartbeat job {job_id} attempt {attempt_id} status {}", resp.status);
+                        log_line(
+                            &name,
+                            format!(
+                                "heartbeat job {job_id} attempt {attempt_id} returned status {}",
+                                resp.status
+                            ),
+                        );
                     }
                     Err(err) => {
-                        eprintln!("[{name}] heartbeat error job {job_id} attempt {attempt_id}: {err}");
+                        log_line(
+                            &name,
+                            format!(
+                                "heartbeat error job {job_id} attempt {attempt_id}: {err}"
+                            ),
+                        );
                     }
                 }
             }
@@ -414,8 +490,10 @@ async fn submit_with_retry(
     name: &str,
     job_id: u64,
     attempt_id: u64,
+    block: u64,
     hits: u64,
     max_backoff: Duration,
+    server_lost: &mut bool,
     mut gone_rx: watch::Receiver<bool>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> SubmitOutcome {
@@ -428,34 +506,71 @@ async fn submit_with_retry(
             return SubmitOutcome::Shutdown;
         }
         if *gone_rx.borrow() {
+            log_line(
+                name,
+                format!(
+                    "dropped block {block} (job {job_id} attempt {attempt_id}): server returned 410"
+                ),
+            );
             return SubmitOutcome::Dropped;
         }
 
         match client.post_json(&path, &body).await {
-            Ok(resp) if resp.status == 200 => return SubmitOutcome::Accepted,
+            Ok(resp) if resp.status == 200 => {
+                if *server_lost {
+                    *server_lost = false;
+                    log_line(name, "reconnected to server");
+                }
+                return SubmitOutcome::Accepted;
+            }
             Ok(resp) if resp.status == 409 || resp.status == 410 => {
-                eprintln!(
-                    "[{name}] result rejected ({}) for job {job_id} attempt {attempt_id}; dropping block",
-                    resp.status
+                if *server_lost {
+                    *server_lost = false;
+                    log_line(name, "reconnected to server");
+                }
+                log_line(
+                    name,
+                    format!(
+                        "dropped block {block} (job {job_id} attempt {attempt_id}): server returned {}",
+                        resp.status
+                    ),
                 );
                 return SubmitOutcome::Dropped;
             }
             Ok(resp) => {
-                eprintln!(
-                    "[{name}] submit status {} for job {job_id} attempt {attempt_id}; retrying in {backoff:?}",
-                    resp.status
-                );
+                if !*server_lost {
+                    *server_lost = true;
+                    log_line(
+                        name,
+                        format!(
+                            "lost server (submit status {}); retrying block {block} in {backoff:?}",
+                            resp.status
+                        ),
+                    );
+                }
             }
             Err(err) => {
-                eprintln!(
-                    "[{name}] submit error for job {job_id} attempt {attempt_id}: {err}; retrying in {backoff:?}"
-                );
+                if !*server_lost {
+                    *server_lost = true;
+                    log_line(
+                        name,
+                        format!("lost server ({err}); retrying block {block} in {backoff:?}"),
+                    );
+                }
             }
         }
 
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
-            _ = wait_true(&mut gone_rx) => return SubmitOutcome::Dropped,
+            _ = wait_true(&mut gone_rx) => {
+                log_line(
+                    name,
+                    format!(
+                        "dropped block {block} (job {job_id} attempt {attempt_id}): server returned 410"
+                    ),
+                );
+                return SubmitOutcome::Dropped;
+            }
             _ = wait_true(shutdown) => return SubmitOutcome::Shutdown,
         }
         backoff = next_backoff(backoff, max_backoff);
@@ -490,4 +605,52 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+fn format_utc_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_utc_secs(secs)
+}
+
+fn format_utc_secs(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn log_line(name: &str, message: impl AsRef<str>) {
+    let ts = format_utc_now();
+    println!("{ts} [{name}] {}", message.as_ref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_timestamp_formatting() {
+        assert_eq!(format_utc_secs(0), "1970-01-01 00:00:00Z");
+        assert_eq!(format_utc_secs(1_798_761_600), "2027-01-01 00:00:00Z");
+    }
 }

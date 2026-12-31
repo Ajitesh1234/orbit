@@ -89,3 +89,17 @@
   - The Review 1 test spawns three real `orbit-worker` child processes, pauses the victim for 15 s, proves the victim holds a live attempt (`AttemptId(1)`) in SQLite before calling `kill()`, ticks the coordinator (2 s lease), and verifies the surviving two workers finish the 5-block job with the exact `run_block` sum and that `AttemptId(1)` ended `SUPERSEDED`.
   - Fixed local sandbox limits cannot be raised remotely by the coordinator.
   - **Unfinished tests from Task 05 (deferred by request):** dedicated automated tests for (1) wrong wasm hash refused by the worker, (2) Stop/Ctrl+C abandoning the current attempt and exiting within 2 s even when the server is unreachable, (3) worker surviving a coordinator restart mid-job, and (4) sandbox failure abandoning and waiting before leasing again.
+
+## 2026-12-31 — Task 06 Part A: worker messages, `GET /jobs`, and embedded web page
+- **Change:** Added one-line UTC timestamped lifecycle logs to `orbit-worker` (`worker/src/lib.rs`: starts, gets block, finishes, drops/abandons, loses server, reconnects, stops; never prints token; zero new crates). Added `GET /jobs` (latest 20 jobs, newest first, sharing `build_job_status` with `GET /jobs/{id}`) and public `GET /` embedding `coordinator/src/index.html` via `include_str!` (inline CSS/JS, memory-only token, seed/blocks form, job list with status/progress bar/`pi`/Cancel button, 2 s refresh, clear `401` and unreachable-server messages, `textContent` only). Added `index_is_public_and_get_jobs_requires_token_newest_first` and included `GET /jobs` in `auth_required_on_every_route_and_binary_refuses_without_token` (`coordinator/tests/coordinator.rs`), plus `utc_timestamp_formatting` unit test (`worker/src/lib.rs`).
+- **Test result:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -- --nocapture` all passed on the first run across all 6 crates with zero warnings.
+  - `orbit-coordinator`: 15 passed, 0 failed.
+  - `orbit-worker`: 1 unit test + 2 integration tests passed.
+  - `orbit-core`: 14 unit tests + 10,000-case `proptest` passed (`commits=3698, late_uploads=9944, late_commits=1425, cancels=4809, task_failures=410, job_succeeded=1582, active_to_pending=19568, invalid_rejected=294865`).
+  - `orbit-montecarlo`: 1 passed.
+  - `orbit-sandbox`: 3 passed.
+  - `orbit-storage`: 2 unit tests + 5 integration tests + 50-run crash test passed (`runs=50, attempts=50, total_reported=367, total_saved=402, extra_unreported=35`).
+- **Decisions & limits:**
+  - Only `GET /` is mounted outside the bearer-token middleware; all other routes (including `GET /jobs`) remain protected.
+  - Token is stored solely in a JavaScript variable (`currentToken`), never in `localStorage`, `sessionStorage`, or cookies, and cleared on `beforeunload`.
+  - **Unfinished (Part B — only if asked):** `GET /workers` and the live workers table on the page. Also, the deferred Task 05 tests remain unimplemented.

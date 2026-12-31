@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State as AxumState};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use orbit_core::{
@@ -29,6 +29,10 @@ pub const MIN_BLOCKS_PER_JOB: u64 = 1;
 pub const MAX_BLOCKS_PER_JOB: u64 = 1_000;
 /// Default attempt lease duration.
 pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(30);
+/// Maximum number of jobs returned by `GET /jobs`.
+pub const MAX_LIST_JOBS: usize = 20;
+
+const INDEX_HTML: &str = include_str!("index.html");
 /// Default recommended worker heartbeat interval.
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -323,10 +327,11 @@ impl Coordinator {
         &self.config
     }
 
-    /// Builds the `axum` router with bearer-token auth protecting every route.
+    /// Builds the `axum` router. Only `GET /` is public; every other route
+    /// requires the bearer token.
     pub fn router(&self) -> Router {
-        Router::new()
-            .route("/jobs", post(handle_create_job))
+        let protected = Router::new()
+            .route("/jobs", post(handle_create_job).get(handle_list_jobs))
             .route("/jobs/{id}", get(handle_get_job))
             .route("/jobs/{id}/cancel", post(handle_cancel_job))
             .route("/work/lease", post(handle_lease_work))
@@ -340,7 +345,11 @@ impl Coordinator {
             .layer(middleware::from_fn_with_state(
                 self.clone(),
                 require_token_middleware,
-            ))
+            ));
+
+        Router::new()
+            .route("/", get(handle_index))
+            .merge(protected)
             .with_state(self.clone())
     }
 
@@ -501,6 +510,24 @@ impl Coordinator {
             .jobs
             .get(&job_id)
             .ok_or_else(|| CoordinatorError::NotFound(format!("job {}", job_id.0)))?;
+        self.build_job_status(job_id, entry).await
+    }
+
+    /// Returns the latest 20 jobs, newest first, with the same fields as `get_job`.
+    pub async fn list_jobs(&self) -> Result<Vec<JobStatusResponse>, CoordinatorError> {
+        let inner = self.inner.lock().await;
+        let mut out = Vec::with_capacity(inner.jobs.len().min(MAX_LIST_JOBS));
+        for (&job_id, entry) in inner.jobs.iter().rev().take(MAX_LIST_JOBS) {
+            out.push(self.build_job_status(job_id, entry).await?);
+        }
+        Ok(out)
+    }
+
+    async fn build_job_status(
+        &self,
+        job_id: JobId,
+        entry: &JobEntry,
+    ) -> Result<JobStatusResponse, CoordinatorError> {
         let state = entry.handle.state();
         let total_tasks = state.tasks().len();
         let committed_tasks = state
@@ -1030,6 +1057,16 @@ async fn require_token_middleware(
     }
 
     next.run(request).await
+}
+
+async fn handle_index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn handle_list_jobs(
+    AxumState(coordinator): AxumState<Coordinator>,
+) -> Result<Json<Vec<JobStatusResponse>>, CoordinatorError> {
+    Ok(Json(coordinator.list_jobs().await?))
 }
 
 async fn handle_create_job(

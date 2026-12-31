@@ -845,6 +845,7 @@ async fn ten_failures_fails_task_and_job() {
 async fn auth_required_on_every_route_and_binary_refuses_without_token() {
     let srv = TestServer::start().await;
     let routes = [
+        ("GET", "/jobs", None),
         (
             "POST",
             "/jobs",
@@ -1437,4 +1438,55 @@ async fn job_with_mismatched_wasm_hash_is_never_leased() {
     assert_eq!(lease.job_id, matching.0);
 
     coord.close().await;
+}
+
+#[tokio::test]
+async fn index_is_public_and_get_jobs_requires_token_newest_first() {
+    let srv = TestServer::start().await;
+
+    // GET / must succeed without a token and must never use innerHTML or browser storage.
+    let (status, body) = srv.request("GET", "/", None, None).await;
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("Orbit Coordinator"));
+    assert!(html.contains("textContent"));
+    assert!(!html.contains("innerHTML"));
+    assert!(!html.contains("localStorage"));
+    assert!(!html.contains("sessionStorage"));
+
+    // GET /jobs must reject missing and wrong tokens.
+    let (status, _) = srv.request("GET", "/jobs", None, None).await;
+    assert_eq!(status, 401);
+    let (status, _) = srv.request("GET", "/jobs", Some("wrong-token"), None).await;
+    assert_eq!(status, 401);
+
+    // Create 22 jobs; GET /jobs must return only the latest 20, newest first.
+    for seed in 1..=22u64 {
+        let (status, _) = srv
+            .post_json("/jobs", &CreateJobRequest { seed, blocks: 1 })
+            .await;
+        assert_eq!(status, 201);
+    }
+
+    let (status, body) = srv.get("/jobs").await;
+    assert_eq!(status, 200);
+    let jobs: Vec<JobStatusResponse> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(jobs.len(), 20);
+    let ids: Vec<u64> = jobs.iter().map(|j| j.job_id).collect();
+    let expected: Vec<u64> = (3..=22).rev().collect();
+    assert_eq!(ids, expected);
+
+    // Fields match GET /jobs/{id}.
+    let (status, body) = srv.get("/jobs/22").await;
+    assert_eq!(status, 200);
+    let single: JobStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(jobs[0].job_id, single.job_id);
+    assert_eq!(jobs[0].status, single.status);
+    assert_eq!(jobs[0].committed_tasks, single.committed_tasks);
+    assert_eq!(jobs[0].total_tasks, single.total_tasks);
+    assert_eq!(jobs[0].hits, single.hits);
+    assert_eq!(jobs[0].samples, single.samples);
+    assert_eq!(jobs[0].pi, single.pi);
+
+    srv.stop().await;
 }
