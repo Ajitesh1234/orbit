@@ -611,6 +611,9 @@ impl Coordinator {
             if entry.handle.state().job() != JobState::Running {
                 return None;
             }
+            if entry.settings.wasm_sha256 != self.wasm_sha256.as_ref() {
+                return None;
+            }
             let task_id = entry
                 .handle
                 .state()

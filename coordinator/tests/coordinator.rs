@@ -1370,3 +1370,71 @@ async fn restart_recovery_mid_job_and_draft_ready_cancelled() {
 
     coord2.close().await;
 }
+
+#[tokio::test]
+async fn job_with_mismatched_wasm_hash_is_never_leased() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("mismatch_wasm.db");
+    let wasm = wasm_bytes();
+
+    // Seed a RUNNING job in SQLite with a different wasm SHA-256 than the loaded file.
+    let side = EventStore::open(&db_path).await.unwrap();
+    let mut handle = side
+        .create_job_with_settings(
+            JobId(1),
+            &JobSettings {
+                seed: 55,
+                blocks: 1,
+                wasm_sha256: "0".repeat(64),
+            },
+        )
+        .await
+        .unwrap();
+    handle
+        .apply(Event::AddTask {
+            task_id: TaskId(1),
+            deps: vec![],
+        })
+        .await
+        .unwrap();
+    handle.apply(Event::JobReady).await.unwrap();
+    handle.apply(Event::JobStart).await.unwrap();
+    drop(handle);
+    side.close().await;
+
+    let coord = Coordinator::open(
+        &db_path,
+        wasm,
+        TOKEN.to_owned(),
+        CoordinatorConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(coord.get_job(JobId(1)).await.unwrap().status, "RUNNING");
+
+    // Job 1 must never be leased because its saved wasm hash differs from the loaded file.
+    assert!(
+        coord
+            .lease_work("worker-1", Instant::now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A job created with the matching wasm hash IS leased normally.
+    let matching = coord
+        .create_job(CreateJobRequest {
+            seed: 56,
+            blocks: 1,
+        })
+        .await
+        .unwrap();
+    let lease = coord
+        .lease_work("worker-1", Instant::now())
+        .await
+        .unwrap()
+        .expect("matching job should be leased");
+    assert_eq!(lease.job_id, matching.0);
+
+    coord.close().await;
+}
