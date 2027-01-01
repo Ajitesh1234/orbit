@@ -167,3 +167,8 @@
   - Monte Carlo API, JSON shape (for `MonteCarlo` leases), and legacy SQLite databases remain compatible (verified by `legacy_montecarlo_database_keeps_working`).
   - **Note on prior work:** spot-checking and credibility-based checking date to Sarmenta (2001).
   - **Unfinished:** Task 10 Part C (`orbit-cli` and image-tile demo script).
+
+## 2027-01-01: Task 10 Part C and fixes
+- Fixed: worker clamped custom tasks to 1 KB output and 500M fuel; `/result` accepted custom-task answers; a failed write during lease left a block without a timer.
+- Added `orbit-cli`, `image-demo.ps1`, `--max-memory-mb` (default 128).
+- The timer fix has no fault-injection test yet. `image-demo.ps1` not yet run on Windows.

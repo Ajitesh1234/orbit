@@ -26,9 +26,12 @@ pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(10);
 pub const DEFAULT_FAILURE_WAIT: Duration = Duration::from_secs(2);
 
 /// Fixed local sandbox limits enforced by the worker (cannot be raised remotely).
+const MAX_TASK_FUEL: u64 = 5_000_000_000;
+const MAX_TASK_OUTPUT: u64 = 16 << 20;
+
 pub const DEFAULT_SANDBOX_LIMITS: Limits = Limits {
     fuel: 500_000_000,
-    memory_bytes: 16 << 20,
+    memory_bytes: 128 << 20,
     output_bytes: 1 << 10,
 };
 
@@ -350,15 +353,17 @@ pub async fn run_worker(
 
         // Enforce local caps (server can only ask for tighter limits, never raise them).
         let effective_limits = if is_generic {
+            // Fuel and output size belong to the job, up to the server maximums.
+            // The owner's limits are memory and CPU.
             let job_fuel = lease.fuel.unwrap_or(config.limits.fuel);
             let job_out = lease
                 .output_bytes
                 .unwrap_or(config.limits.output_bytes as u64);
             let job_mem = lease.memory_bytes.unwrap_or(local_mem);
             Limits {
-                fuel: job_fuel.min(config.limits.fuel),
+                fuel: job_fuel.min(MAX_TASK_FUEL),
                 memory_bytes: job_mem.min(local_mem) as usize,
-                output_bytes: job_out.min(config.limits.output_bytes as u64) as usize,
+                output_bytes: job_out.min(MAX_TASK_OUTPUT) as usize,
             }
         } else {
             config.limits

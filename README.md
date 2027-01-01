@@ -119,3 +119,6 @@ The coordinator recomputes 10% of results itself (`--audit-percent 0..100`). A w
 ## Speed
 - `--threads N` runs N blocks at once (default 1). `--max-cpu` then applies to each thread.
 - `speed-test.ps1` compares thread counts.
+
+## Your own tasks
+`orbit-cli` submits any task built with `orbit-sdk` and collects results. Run `orbit-cli` for the commands, or `image-demo.ps1` for a full demo.

@@ -16,6 +16,7 @@ struct Args {
     pause_ms: u64,
     cheat: bool,
     threads: u8,
+    max_memory_mb: usize,
     max_cpu: u8,
     pause_when_busy: Option<u8>,
 }
@@ -28,6 +29,7 @@ fn parse_args() -> Result<Args, String> {
     let mut cheat = false;
     let mut max_cpu = 100;
     let mut threads = 1;
+    let mut max_memory_mb = 128;
     let mut pause_when_busy = None;
 
     while let Some(flag) = args.next() {
@@ -53,6 +55,13 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|err| format!("invalid --pause-ms '{raw}': {err}"))?;
             }
             "--cheat" => cheat = true,
+            "--max-memory-mb" => {
+                max_memory_mb = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|m| (16..=512).contains(m))
+                    .ok_or("--max-memory-mb needs 16 to 512")?;
+            }
             "--threads" => threads = percent("--threads", args.next())?,
             "--max-cpu" => max_cpu = percent("--max-cpu", args.next())?,
             "--pause-when-busy" => {
@@ -70,6 +79,7 @@ fn parse_args() -> Result<Args, String> {
         pause_ms,
         cheat,
         threads,
+        max_memory_mb,
         max_cpu,
         pause_when_busy,
     })
@@ -82,7 +92,7 @@ async fn main() {
         Err(err) => {
             eprintln!("error: {err}");
             eprintln!(
-                "usage: orbit-worker --server http://IP:7000 --name NAME [--pause-ms N] [--cheat] [--threads 1-100] [--max-cpu 1-100] [--pause-when-busy 1-100]"
+                "usage: orbit-worker --server http://IP:7000 --name NAME [--pause-ms N] [--cheat] [--max-memory-mb 16-512] [--threads 1-100] [--max-cpu 1-100] [--pause-when-busy 1-100]"
             );
             std::process::exit(2);
         }
@@ -115,6 +125,7 @@ async fn main() {
         config.pause = Duration::from_millis(args.pause_ms);
         config.cheat = args.cheat;
         config.max_cpu = args.max_cpu;
+        config.limits.memory_bytes = args.max_memory_mb << 20;
         config.pause_when_busy = args.pause_when_busy;
         let shutdown = shutdown_rx.clone();
         lanes.spawn(async move {

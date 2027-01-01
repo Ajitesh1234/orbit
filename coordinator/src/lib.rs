@@ -1288,6 +1288,10 @@ impl Coordinator {
             entry.next_attempt_id = entry.next_attempt_id.saturating_add(1);
             (attempt_id, lease_info)
         };
+        // Start the timer at once: if a later write fails, the block still expires.
+        inner
+            .deadlines
+            .insert((job_id, attempt_id), now + self.config.lease_duration);
 
         let (kind, seed, wasm_sha256, fuel, output_bytes, memory_bytes) = lease_info;
         let input_sha256 = if kind.is_some() {
@@ -1304,9 +1308,6 @@ impl Coordinator {
             .await?;
 
         let block = task_id.0 - 1;
-        inner
-            .deadlines
-            .insert((job_id, attempt_id), now + self.config.lease_duration);
         inner
             .attempt_workers
             .insert((job_id, attempt_id), worker.to_owned());
@@ -1540,6 +1541,20 @@ impl Coordinator {
             return Err(CoordinatorError::BadRequest(format!(
                 "hits {hits} exceeds samples per block ({SAMPLES_PER_BLOCK})"
             )));
+        }
+        // This route is for pi only: custom tasks must use /output, which checks
+        // the device and the size.
+        let custom = self
+            .inner
+            .lock()
+            .await
+            .jobs
+            .get(&job_id)
+            .is_some_and(|e| matches!(e.kind, JobKind::Generic(_)));
+        if custom {
+            return Err(CoordinatorError::Conflict(
+                "this job takes /output, not /result".to_owned(),
+            ));
         }
         self.submit_bytes_inner(job_id, attempt_id, &hits.to_le_bytes(), None, now)
             .await
