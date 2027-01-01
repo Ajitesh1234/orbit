@@ -14,8 +14,12 @@ tokio = { version = "=1.45.1", features = ["io-util", "macros", "net", "rt-multi
 
 [dev-dependencies]
 axum = { version = "=0.8.4", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "=0.22.1"
 orbit-coordinator = { path = "../coordinator" }
 orbit-core = { path = "../core" }
+orbit-example-grayscale = { path = "../examples/grayscale" }
+orbit-example-wordcount = { path = "../examples/wordcount" }
 orbit-montecarlo = { path = "../templates" }
 orbit-storage = { path = "../storage" }
 tempfile = "=3.27.0"
+wat = "=1.264.0"

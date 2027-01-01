@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 axum = { version = "=0.8.4", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "=0.22.1"
 hex = "=0.4.3"
 orbit-core = { path = "../core" }
 orbit-sandbox = { path = "../sandbox" }
@@ -18,3 +19,4 @@ tokio = { version = "=1.45.1", features = ["macros", "net", "rt-multi-thread", "
 orbit-montecarlo = { path = "../templates" }
 sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "=3.27.0"
+wat = "=1.264.0"

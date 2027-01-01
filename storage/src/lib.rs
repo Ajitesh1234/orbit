@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use orbit_core::{AttemptId, Changes, Event, JobId, State};
+use orbit_core::{AttemptId, Changes, Event, JobId, State, TaskId};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
@@ -29,6 +29,33 @@ pub struct JobSettings {
 pub struct StoredResult {
     pub sha256: String,
     pub bytes: Vec<u8>,
+}
+
+/// Immutable settings stored alongside a generic WebAssembly job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericJobSettings {
+    pub module_sha256: String,
+    pub task_count: u64,
+    pub fuel: u64,
+    pub output_bytes: u64,
+    pub memory_bytes: u64,
+    pub failure_reason: Option<String>,
+}
+
+/// Input bytes stored for a single task of a generic job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredInput {
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Recorded execution failure for a task attempt (deduplicated by attempt).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFailure {
+    pub task_id: TaskId,
+    pub attempt_id: AttemptId,
+    pub device: String,
+    pub reason: String,
 }
 
 /// Errors returned by [`EventStore`] and [`JobHandle`].
@@ -284,6 +311,70 @@ impl EventStore {
         .execute(&pool)
         .await?;
 
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS modules (
+                sha256 TEXT PRIMARY KEY,
+                bytes BLOB NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS generic_job_settings (
+                job_id INTEGER PRIMARY KEY,
+                module_sha256 TEXT NOT NULL,
+                task_count INTEGER NOT NULL CHECK (task_count >= 1 AND task_count <= 1000),
+                fuel INTEGER NOT NULL CHECK (fuel >= 1),
+                output_bytes INTEGER NOT NULL CHECK (output_bytes >= 0),
+                memory_bytes INTEGER NOT NULL CHECK (memory_bytes >= 1),
+                failure_reason TEXT,
+                FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS task_inputs (
+                job_id INTEGER NOT NULL,
+                task_id INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                bytes BLOB NOT NULL,
+                PRIMARY KEY (job_id, task_id),
+                FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS task_failures (
+                job_id INTEGER NOT NULL,
+                task_id INTEGER NOT NULL,
+                attempt_id INTEGER NOT NULL,
+                device TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                PRIMARY KEY (job_id, attempt_id),
+                FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS attempt_leases (
+                job_id INTEGER NOT NULL,
+                attempt_id INTEGER NOT NULL,
+                worker TEXT NOT NULL,
+                device TEXT NOT NULL,
+                PRIMARY KEY (job_id, attempt_id),
+                FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
         Ok(Self { pool })
     }
 
@@ -475,6 +566,296 @@ impl EventStore {
             })),
             None => Ok(None),
         }
+    }
+
+    /// Persists a validated WebAssembly module idempotently by SHA-256.
+    pub async fn save_module(&self, sha256: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        sqlx::query("INSERT OR IGNORE INTO modules (sha256, bytes) VALUES (?1, ?2)")
+            .bind(sha256)
+            .bind(bytes)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Loads a stored WebAssembly module by SHA-256.
+    pub async fn load_module(&self, sha256: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let row = sqlx::query("SELECT bytes FROM modules WHERE sha256 = ?1")
+            .bind(sha256)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(row.try_get("bytes")?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Creates a generic WebAssembly job together with its settings and all task inputs
+    /// in a single transaction.
+    pub async fn create_generic_job(
+        &self,
+        job_id: JobId,
+        settings: &GenericJobSettings,
+        inputs: &[(String, Vec<u8>)],
+    ) -> Result<JobHandle, StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        if !(1..=1000).contains(&settings.task_count) || inputs.len() as u64 != settings.task_count
+        {
+            return Err(StorageError::InvalidSettings {
+                job_id,
+                message: format!(
+                    "task_count must be 1..=1000 and match inputs length (task_count={}, inputs={})",
+                    settings.task_count,
+                    inputs.len()
+                ),
+            });
+        }
+        let task_count_sql = check_i64("task_count", settings.task_count)?;
+        let fuel_sql = check_i64("fuel", settings.fuel)?;
+        let output_sql = check_i64("output_bytes", settings.output_bytes)?;
+        let memory_sql = check_i64("memory_bytes", settings.memory_bytes)?;
+
+        let mut tx = self.pool.begin().await?;
+        if let Err(err) = sqlx::query("INSERT INTO jobs (job_id, head_version) VALUES (?1, 0)")
+            .bind(job_id_sql)
+            .execute(&mut *tx)
+            .await
+        {
+            let _ = tx.rollback().await;
+            if is_unique_violation(&err) {
+                return Err(StorageError::Conflict { job_id, version: 0 });
+            }
+            return Err(StorageError::Db(err));
+        }
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO generic_job_settings (job_id, module_sha256, task_count, fuel, output_bytes, memory_bytes, failure_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .bind(job_id_sql)
+        .bind(&settings.module_sha256)
+        .bind(task_count_sql)
+        .bind(fuel_sql)
+        .bind(output_sql)
+        .bind(memory_sql)
+        .bind(&settings.failure_reason)
+        .execute(&mut *tx)
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(StorageError::Db(err));
+        }
+
+        for (idx, (sha256, bytes)) in inputs.iter().enumerate() {
+            let task_id_sql = check_i64("task_id", idx as u64 + 1)?;
+            if let Err(err) = sqlx::query(
+                "INSERT INTO task_inputs (job_id, task_id, sha256, bytes) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(job_id_sql)
+            .bind(task_id_sql)
+            .bind(sha256)
+            .bind(bytes)
+            .execute(&mut *tx)
+            .await
+            {
+                let _ = tx.rollback().await;
+                return Err(StorageError::Db(err));
+            }
+        }
+
+        tx.commit().await?;
+        Ok(JobHandle {
+            store: self.clone(),
+            state: State::new(job_id),
+            needs_reload: false,
+        })
+    }
+
+    /// Loads immutable settings for a generic job, returning `None` for Monte Carlo jobs.
+    pub async fn load_generic_job_settings(
+        &self,
+        job_id: JobId,
+    ) -> Result<Option<GenericJobSettings>, StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        let row = sqlx::query(
+            "SELECT module_sha256, task_count, fuel, output_bytes, memory_bytes, failure_reason
+             FROM generic_job_settings WHERE job_id = ?1",
+        )
+        .bind(job_id_sql)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let to_u64 = |field: &'static str, v: i64| {
+            u64::try_from(v).map_err(|_| StorageError::InvalidSettings {
+                job_id,
+                message: format!("invalid negative {field} {v}"),
+            })
+        };
+
+        Ok(Some(GenericJobSettings {
+            module_sha256: row.try_get("module_sha256")?,
+            task_count: to_u64("task_count", row.try_get::<i64, _>("task_count")?)?,
+            fuel: to_u64("fuel", row.try_get::<i64, _>("fuel")?)?,
+            output_bytes: to_u64("output_bytes", row.try_get::<i64, _>("output_bytes")?)?,
+            memory_bytes: to_u64("memory_bytes", row.try_get::<i64, _>("memory_bytes")?)?,
+            failure_reason: row.try_get("failure_reason")?,
+        }))
+    }
+
+    /// Stores the failure reason for a generic job.
+    pub async fn set_job_failure_reason(
+        &self,
+        job_id: JobId,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        sqlx::query("UPDATE generic_job_settings SET failure_reason = ?1 WHERE job_id = ?2")
+            .bind(reason)
+            .bind(job_id_sql)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Loads input bytes and hash for a task of a generic job.
+    pub async fn load_task_input(
+        &self,
+        job_id: JobId,
+        task_id: TaskId,
+    ) -> Result<Option<StoredInput>, StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        let task_id_sql = check_i64("task_id", task_id.0)?;
+        let row =
+            sqlx::query("SELECT sha256, bytes FROM task_inputs WHERE job_id = ?1 AND task_id = ?2")
+                .bind(job_id_sql)
+                .bind(task_id_sql)
+                .fetch_optional(&self.pool)
+                .await?;
+        match row {
+            Some(row) => Ok(Some(StoredInput {
+                sha256: row.try_get("sha256")?,
+                bytes: row.try_get("bytes")?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Records a task attempt failure deduplicated by `(job_id, attempt_id)`.
+    /// Returns `true` if newly recorded, `false` if already present.
+    pub async fn record_task_failure(
+        &self,
+        job_id: JobId,
+        failure: &TaskFailure,
+    ) -> Result<bool, StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        let task_id_sql = check_i64("task_id", failure.task_id.0)?;
+        let attempt_id_sql = check_i64("attempt_id", failure.attempt_id.0)?;
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO task_failures (job_id, task_id, attempt_id, device, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(job_id_sql)
+        .bind(task_id_sql)
+        .bind(attempt_id_sql)
+        .bind(&failure.device)
+        .bind(&failure.reason)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Loads all recorded task attempt failures for a job.
+    pub async fn load_task_failures(
+        &self,
+        job_id: JobId,
+    ) -> Result<Vec<TaskFailure>, StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        let rows = sqlx::query(
+            "SELECT task_id, attempt_id, device, reason FROM task_failures WHERE job_id = ?1 ORDER BY attempt_id ASC",
+        )
+        .bind(job_id_sql)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let task_id_sql: i64 = row.try_get("task_id")?;
+            let attempt_id_sql: i64 = row.try_get("attempt_id")?;
+            let task_id =
+                TaskId(
+                    u64::try_from(task_id_sql).map_err(|_| StorageError::IdOutOfRange {
+                        kind: "task_id",
+                        value: task_id_sql as u64,
+                    })?,
+                );
+            let attempt_id = AttemptId(u64::try_from(attempt_id_sql).map_err(|_| {
+                StorageError::IdOutOfRange {
+                    kind: "attempt_id",
+                    value: attempt_id_sql as u64,
+                }
+            })?);
+            out.push(TaskFailure {
+                task_id,
+                attempt_id,
+                device: row.try_get("device")?,
+                reason: row.try_get("reason")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Records which worker and device hold a leased attempt.
+    pub async fn save_attempt_lease(
+        &self,
+        job_id: JobId,
+        attempt_id: AttemptId,
+        worker: &str,
+        device: &str,
+    ) -> Result<(), StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        let attempt_id_sql = check_i64("attempt_id", attempt_id.0)?;
+        sqlx::query(
+            "INSERT OR REPLACE INTO attempt_leases (job_id, attempt_id, worker, device)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(job_id_sql)
+        .bind(attempt_id_sql)
+        .bind(worker)
+        .bind(device)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Loads recorded `(attempt_id, worker, device)` owners for a job.
+    pub async fn load_attempt_leases(
+        &self,
+        job_id: JobId,
+    ) -> Result<Vec<(AttemptId, String, String)>, StorageError> {
+        let job_id_sql = check_i64("job_id", job_id.0)?;
+        let rows = sqlx::query(
+            "SELECT attempt_id, worker, device FROM attempt_leases WHERE job_id = ?1 ORDER BY attempt_id ASC",
+        )
+        .bind(job_id_sql)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let attempt_id_sql: i64 = row.try_get("attempt_id")?;
+            let attempt_id = AttemptId(u64::try_from(attempt_id_sql).map_err(|_| {
+                StorageError::IdOutOfRange {
+                    kind: "attempt_id",
+                    value: attempt_id_sql as u64,
+                }
+            })?);
+            out.push((attempt_id, row.try_get("worker")?, row.try_get("device")?));
+        }
+        Ok(out)
     }
 
     /// Lists all known job IDs in ascending order.

@@ -145,3 +145,25 @@
   - Switched `pixels.chunks_exact(3)` to `pixels.as_chunks::<3>()` in `examples/grayscale/src/lib.rs` to satisfy Rust 1.101 `clippy::chunks_exact_to_as_chunks`, and rebuilt `orbit_example_grayscale.wasm` before running tests.
   - Each example exposes `run_checked(&[u8]) -> Result<Vec<u8>, &'static str>` and `task(&[u8]) -> Vec<u8>` (panics on invalid input, trapping cleanly in Wasm).
   - **Unfinished:** Task 10 Part B (`POST /modules`, generic `POST /jobs`, worker arbitrary-task support, `GET /jobs/{id}/results/{task}`, exact-byte spot checks, HTTP body limits) and Part C (`orbit-cli` and image-tile demo script).
+
+## 2027-01-01 — Task 10 Part B: generic WebAssembly jobs, coordinator & worker support
+- **Change:** Implemented bring-your-own-task execution across `orbit-sandbox`, `orbit-storage`, `orbit-coordinator`, and `orbit-worker` with zero new external crates (reusing already-locked `base64 = "=0.22.1"` and `wat = "=1.264.0"`).
+  - `sandbox/src/lib.rs`: added `validate_module(wasm: &[u8])` requiring compilation, only `orbit.{input_len, read_input, write_output}` imports with exact signatures, and exported `memory` and `run: () -> ()`.
+  - `storage/src/lib.rs`: added backwards-compatible tables `modules`, `generic_job_settings`, `task_inputs`, `task_failures`, and `attempt_leases` (`CREATE TABLE IF NOT EXISTS`) plus helpers. Existing Monte Carlo tables remain untouched.
+  - `coordinator/src/lib.rs`: added `POST /modules` (5 MiB limit), `GET /modules/{sha256}`, generic `POST /jobs` (1..=1000 base64 inputs, 1 MiB each, 50 MiB total, 70 MiB HTTP body limit, server max caps on `fuel`, `output_bytes`, `memory_bytes`), `GET /jobs/{id}/inputs/{task}`, `GET /jobs/{id}/results/{task}`, `POST /work/{job}/{attempt}/output` (16 MiB body limit), and `POST /work/{job}/{attempt}/fail` (64 KiB body limit). Added explicit `DefaultBodyLimit` on all write routes, shared `device` tracking & blocking across `--threads`, `max_memory_bytes` lease skipping (never a failure), exact-byte spot checks (trap/OOF/error rejects and blocks the device, never `500`), device ownership checks on `/output` & `/fail` (`403`), idempotent `/fail`, `3 distinct devices` or `10 total failures` threshold checked in both `/fail`, `tick()`, and startup recovery.
+  - `worker/src/{http,lib,main}.rs`: added `X-Orbit-Device` header & raw-byte POST helpers, shared `device = args.name` across `--threads`, `max_memory_bytes` lease reporting & local limit clamping (`min(job_limit, local_limit)`), generic module/input fetch & SHA-256 checks, `/output` submission with retry, `/fail` on sandbox trap/fuel/output failures, and `/abandon` retained for Ctrl+C/pause.
+  - Tests: added `coordinator/tests/custom_tasks.rs` (7 tests) and `worker/tests/custom_tasks.rs` (3 tests). Updated `docs/TASK-10.md` and `docs/PROGRESS.md`.
+- **Test result:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -- --nocapture` all passed across all 10 workspace crates with zero warnings.
+  - `orbit-coordinator`: 2 (`audit.rs`) + 16 (`coordinator.rs`) + 7 (`custom_tasks.rs`) passed.
+  - `orbit-worker`: 3 unit tests + 3 (`custom_tasks.rs`) + 1 (`limits.rs`) + 2 (`worker.rs`) passed.
+  - `orbit-core`: 14 unit tests + 10,000-case `proptest` passed (`commits=3705, late_uploads=9825, late_commits=1423, cancels=4747, task_failures=405, job_succeeded=1613, active_to_pending=19249, invalid_rejected=291848`).
+  - `orbit-montecarlo`: 1 passed.
+  - `orbit-sandbox`: 1 (`cache.rs`) + 4 (`sandbox.rs`) passed.
+  - `orbit-sdk`: 3 (`examples.rs`) passed.
+  - `orbit-storage`: 2 unit tests + 5 (`storage.rs`) + 50-run `crash.rs` passed (`runs=50, attempts=50, total_reported=453, total_saved=480, extra_unreported=27`).
+- **Decisions & limits:**
+  - `attempt_leases` persists `(job_id, attempt_id, worker, device)` so ownership checks and device blocking work across coordinator restarts.
+  - `task_failures` uses `PRIMARY KEY (job_id, attempt_id)` so repeated `/fail` calls are idempotent and count once. Recording happens before `Event::JobFail`, and `run_post_change_checks_for_job` runs in `/fail`, `tick()`, and startup recovery.
+  - Monte Carlo API, JSON shape (for `MonteCarlo` leases), and legacy SQLite databases remain compatible (verified by `legacy_montecarlo_database_keeps_working`).
+  - **Note on prior work:** spot-checking and credibility-based checking date to Sarmenta (2001).
+  - **Unfinished:** Task 10 Part C (`orbit-cli` and image-tile demo script).

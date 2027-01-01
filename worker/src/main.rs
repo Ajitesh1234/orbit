@@ -103,7 +103,7 @@ async fn main() {
         }
     });
 
-    // Each thread is its own lane, shown as NAME-1, NAME-2, ... on the page.
+    // Each thread is its own lane (NAME-1, NAME-2, ...), sharing `args.name` as device.
     let mut lanes = tokio::task::JoinSet::new();
     for lane in 1..=args.threads {
         let name = match args.threads {
@@ -111,6 +111,7 @@ async fn main() {
             _ => format!("{}-{lane}", args.name),
         };
         let mut config = WorkerConfig::new(args.server.clone(), name, token.clone());
+        config.device = args.name.clone();
         config.pause = Duration::from_millis(args.pause_ms);
         config.cheat = args.cheat;
         config.max_cpu = args.max_cpu;

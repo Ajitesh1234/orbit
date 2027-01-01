@@ -83,11 +83,11 @@ impl HttpClient {
     }
 
     pub async fn get(&self, path: &str) -> Result<HttpResponse, HttpError> {
-        self.request("GET", path, None).await
+        self.request("GET", path, None, None).await
     }
 
     pub async fn post_empty(&self, path: &str) -> Result<HttpResponse, HttpError> {
-        self.request("POST", path, None).await
+        self.request("POST", path, None, None).await
     }
 
     pub async fn post_json<T: serde::Serialize>(
@@ -97,16 +97,50 @@ impl HttpClient {
     ) -> Result<HttpResponse, HttpError> {
         let bytes = serde_json::to_vec(body)
             .map_err(|err| HttpError::MalformedResponse(format!("serialize request: {err}")))?;
-        self.request("POST", path, Some(&bytes)).await
+        self.request("POST", path, Some(("application/json", &bytes)), None)
+            .await
+    }
+
+    pub async fn post_json_with_device<T: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+        device: &str,
+    ) -> Result<HttpResponse, HttpError> {
+        let bytes = serde_json::to_vec(body)
+            .map_err(|err| HttpError::MalformedResponse(format!("serialize request: {err}")))?;
+        self.request(
+            "POST",
+            path,
+            Some(("application/json", &bytes)),
+            Some(device),
+        )
+        .await
+    }
+
+    pub async fn post_bytes_with_device(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        device: &str,
+    ) -> Result<HttpResponse, HttpError> {
+        self.request(
+            "POST",
+            path,
+            Some(("application/octet-stream", bytes)),
+            Some(device),
+        )
+        .await
     }
 
     async fn request(
         &self,
         method: &str,
         path: &str,
-        body: Option<&[u8]>,
+        body: Option<(&str, &[u8])>,
+        device: Option<&str>,
     ) -> Result<HttpResponse, HttpError> {
-        tokio::time::timeout(self.timeout, self.request_inner(method, path, body))
+        tokio::time::timeout(self.timeout, self.request_inner(method, path, body, device))
             .await
             .map_err(|_| HttpError::Timeout)?
     }
@@ -115,18 +149,22 @@ impl HttpClient {
         &self,
         method: &str,
         path: &str,
-        body: Option<&[u8]>,
+        body: Option<(&str, &[u8])>,
+        device: Option<&str>,
     ) -> Result<HttpResponse, HttpError> {
         let mut stream = TcpStream::connect(&self.connect_addr).await?;
-        let payload = body.unwrap_or(&[]);
+        let payload = body.map_or(&[][..], |(_, bytes)| bytes);
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n",
             self.host_header,
             self.token,
             payload.len()
         );
-        if body.is_some() {
-            req.push_str("Content-Type: application/json\r\n");
+        if let Some((content_type, _)) = body {
+            req.push_str(&format!("Content-Type: {content_type}\r\n"));
+        }
+        if let Some(dev) = device {
+            req.push_str(&format!("X-Orbit-Device: {dev}\r\n"));
         }
         req.push_str("\r\n");
 

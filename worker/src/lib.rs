@@ -37,6 +37,8 @@ pub const DEFAULT_SANDBOX_LIMITS: Limits = Limits {
 pub struct WorkerConfig {
     pub server: String,
     pub name: String,
+    /// Device name shared across all `--threads` lanes on one laptop.
+    pub device: String,
     pub token: String,
     pub pause: Duration,
     pub idle_wait: Duration,
@@ -58,6 +60,7 @@ pub struct WorkerConfig {
 impl WorkerConfig {
     pub fn new(server: String, name: String, token: String) -> Self {
         Self {
+            device: name.clone(),
             server,
             name,
             token,
@@ -103,7 +106,9 @@ impl From<HttpError> for WorkerError {
 #[derive(Debug, Serialize)]
 struct LeaseRequest<'a> {
     worker: &'a str,
+    device: &'a str,
     paused: bool,
+    max_memory_bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -111,9 +116,19 @@ struct LeaseResponse {
     job_id: u64,
     task_id: u64,
     attempt_id: u64,
+    #[serde(default)]
+    kind: Option<String>,
     seed: u64,
     block: u64,
     wasm_sha256: String,
+    #[serde(default)]
+    input_sha256: Option<String>,
+    #[serde(default)]
+    fuel: Option<u64>,
+    #[serde(default)]
+    output_bytes: Option<u64>,
+    #[serde(default)]
+    memory_bytes: Option<u64>,
     #[allow(dead_code)]
     lease_secs: u64,
     heartbeat_secs: u64,
@@ -124,13 +139,19 @@ struct ResultRequest {
     hits: u64,
 }
 
+#[derive(Debug, Serialize)]
+struct FailRequest<'a> {
+    reason: &'a str,
+    device: &'a str,
+}
+
 enum HeartbeatOutcome {
     Stopped,
     Gone,
 }
 
 enum ComputeOutcome {
-    Hits(u64),
+    Bytes(Vec<u8>),
     Failed(String),
     Dropped,
     Shutdown,
@@ -188,13 +209,28 @@ pub async fn run_worker(
         }
         if paused {
             // Tell the server, so the page can show it. No work is taken.
-            let _ = lease_once(&client, &config.name, true).await;
+            let _ = lease_once(
+                &client,
+                &config.name,
+                &config.device,
+                true,
+                config.limits.memory_bytes as u64,
+            )
+            .await;
             sleep_or_shutdown(config.idle_wait, &mut shutdown).await;
             continue;
         }
 
         // 1. Lease one block.
-        let lease = match lease_once(&client, &config.name, false).await {
+        let lease = match lease_once(
+            &client,
+            &config.name,
+            &config.device,
+            false,
+            config.limits.memory_bytes as u64,
+        )
+        .await
+        {
             Ok(Some(lease)) => {
                 if server_lost {
                     server_lost = false;
@@ -239,8 +275,34 @@ pub async fn run_worker(
             }
         };
 
-        // 2. Download wasm once per hash and verify SHA-256.
-        let wasm = match ensure_wasm(&client, &mut wasm_cache, &lease.wasm_sha256).await {
+        let is_generic = lease.kind.as_deref() == Some("generic");
+        let local_mem = config.limits.memory_bytes as u64;
+
+        // Owner memory limit cannot be raised remotely; refuse if exceeded without failing task.
+        if is_generic && lease.memory_bytes.is_some_and(|req| req > local_mem) {
+            log_line(
+                &config.name,
+                format!(
+                    "abandoned block {} (job {} task {} attempt {}): requires more memory than local limit",
+                    lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                ),
+            );
+            abandon_best_effort(&client, lease.job_id, lease.attempt_id).await;
+            if sleep_or_shutdown(config.failure_wait, &mut shutdown).await {
+                log_line(&config.name, "stopped");
+                return Ok(());
+            }
+            continue;
+        }
+
+        // 2. Download wasm once per hash and verify SHA-256 (and input for generic jobs).
+        let wasm_path = if is_generic {
+            format!("/modules/{}", lease.wasm_sha256)
+        } else {
+            format!("/wasm/{}", lease.wasm_sha256)
+        };
+        let wasm = match ensure_wasm(&client, &mut wasm_cache, &wasm_path, &lease.wasm_sha256).await
+        {
             Ok(bytes) => bytes,
             Err(msg) => {
                 log_line(
@@ -257,6 +319,49 @@ pub async fn run_worker(
                 }
                 continue;
             }
+        };
+
+        let task_input = if is_generic {
+            let expected_hash = lease.input_sha256.as_deref().unwrap_or("");
+            match fetch_input(&client, lease.job_id, lease.task_id, expected_hash).await {
+                Ok(bytes) => bytes,
+                Err(msg) => {
+                    log_line(
+                        &config.name,
+                        format!(
+                            "abandoned block {} (job {} task {} attempt {}): {msg}",
+                            lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                        ),
+                    );
+                    abandon_best_effort(&client, lease.job_id, lease.attempt_id).await;
+                    if sleep_or_shutdown(config.failure_wait, &mut shutdown).await {
+                        log_line(&config.name, "stopped");
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
+        } else {
+            let mut input = [0u8; 16];
+            input[..8].copy_from_slice(&lease.seed.to_le_bytes());
+            input[8..].copy_from_slice(&lease.block.to_le_bytes());
+            input.to_vec()
+        };
+
+        // Enforce local caps (server can only ask for tighter limits, never raise them).
+        let effective_limits = if is_generic {
+            let job_fuel = lease.fuel.unwrap_or(config.limits.fuel);
+            let job_out = lease
+                .output_bytes
+                .unwrap_or(config.limits.output_bytes as u64);
+            let job_mem = lease.memory_bytes.unwrap_or(local_mem);
+            Limits {
+                fuel: job_fuel.min(config.limits.fuel),
+                memory_bytes: job_mem.min(local_mem) as usize,
+                output_bytes: job_out.min(config.limits.output_bytes as u64) as usize,
+            }
+        } else {
+            config.limits
         };
 
         // 3. Start heartbeat task while pausing and computing.
@@ -284,8 +389,8 @@ pub async fn run_worker(
         let compute_outcome = run_pause_and_sandbox(
             &config,
             wasm,
-            lease.seed,
-            lease.block,
+            task_input,
+            effective_limits,
             gone_rx.clone(),
             &mut shutdown,
         )
@@ -296,19 +401,37 @@ pub async fn run_worker(
             config.max_cpu,
         );
 
-        let hits = match compute_outcome {
-            ComputeOutcome::Hits(hits) => hits,
+        let mut output_bytes = match compute_outcome {
+            ComputeOutcome::Bytes(bytes) => bytes,
             ComputeOutcome::Failed(msg) => {
-                log_line(
-                    &config.name,
-                    format!(
-                        "abandoned block {} (job {} task {} attempt {}): sandbox failed ({msg})",
-                        lease.block, lease.job_id, lease.task_id, lease.attempt_id
-                    ),
-                );
                 let _ = hb_stop_tx.send(());
                 let _ = hb_task.await;
-                abandon_best_effort(&client, lease.job_id, lease.attempt_id).await;
+                if is_generic {
+                    log_line(
+                        &config.name,
+                        format!(
+                            "failed block {} (job {} task {} attempt {}): {msg}",
+                            lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                        ),
+                    );
+                    report_fail_best_effort(
+                        &client,
+                        lease.job_id,
+                        lease.attempt_id,
+                        &config.device,
+                        &msg,
+                    )
+                    .await;
+                } else {
+                    log_line(
+                        &config.name,
+                        format!(
+                            "abandoned block {} (job {} task {} attempt {}): sandbox failed ({msg})",
+                            lease.block, lease.job_id, lease.task_id, lease.attempt_id
+                        ),
+                    );
+                    abandon_best_effort(&client, lease.job_id, lease.attempt_id).await;
+                }
                 if sleep_or_shutdown(config.failure_wait, &mut shutdown).await {
                     log_line(&config.name, "stopped");
                     return Ok(());
@@ -343,22 +466,73 @@ pub async fn run_worker(
             }
         };
 
-        let hits = if config.cheat { hits ^ 1 } else { hits };
-
-        // 4. Submit hits (keep retrying the same value if server is unreachable).
-        let submit_result = submit_with_retry(
-            &client,
-            &config.name,
-            lease.job_id,
-            lease.attempt_id,
-            lease.block,
-            hits,
-            config.max_backoff,
-            &mut server_lost,
-            gone_rx,
-            &mut shutdown,
-        )
-        .await;
+        // 4. Submit result bytes (keep retrying the same value if server is unreachable).
+        let (submit_result, log_detail) = if is_generic {
+            if config.cheat {
+                if let Some(last) = output_bytes.last_mut() {
+                    *last ^= 1;
+                } else {
+                    output_bytes.push(1);
+                }
+            }
+            let detail = format!("{} bytes", output_bytes.len());
+            let res = submit_output_with_retry(
+                &client,
+                &config.name,
+                &config.device,
+                lease.job_id,
+                lease.attempt_id,
+                lease.block,
+                &output_bytes,
+                config.max_backoff,
+                &mut server_lost,
+                gone_rx,
+                &mut shutdown,
+            )
+            .await;
+            (res, detail)
+        } else {
+            let Ok(raw) = <[u8; 8]>::try_from(output_bytes.as_slice()) else {
+                let _ = hb_stop_tx.send(());
+                let _ = hb_task.await;
+                log_line(
+                    &config.name,
+                    format!(
+                        "abandoned block {} (job {} task {} attempt {}): expected 8 output bytes, got {}",
+                        lease.block,
+                        lease.job_id,
+                        lease.task_id,
+                        lease.attempt_id,
+                        output_bytes.len()
+                    ),
+                );
+                abandon_best_effort(&client, lease.job_id, lease.attempt_id).await;
+                if sleep_or_shutdown(config.failure_wait, &mut shutdown).await {
+                    log_line(&config.name, "stopped");
+                    return Ok(());
+                }
+                continue;
+            };
+            let mut hits = u64::from_le_bytes(raw);
+            if config.cheat {
+                hits ^= 1;
+            }
+            let detail = format!("hits {hits}");
+            let res = submit_with_retry(
+                &client,
+                &config.name,
+                lease.job_id,
+                lease.attempt_id,
+                lease.block,
+                hits,
+                config.max_backoff,
+                &mut server_lost,
+                gone_rx,
+                &mut shutdown,
+            )
+            .await;
+            (res, detail)
+        };
 
         let _ = hb_stop_tx.send(());
         let _ = hb_task.await;
@@ -368,7 +542,7 @@ pub async fn run_worker(
                 log_line(
                     &config.name,
                     format!(
-                        "finished block {} (job {} task {} attempt {} hits {hits})",
+                        "finished block {} (job {} task {} attempt {} {log_detail})",
                         lease.block, lease.job_id, lease.task_id, lease.attempt_id
                     ),
                 );
@@ -438,10 +612,20 @@ impl Drop for BusyMonitor {
 async fn lease_once(
     client: &HttpClient,
     worker: &str,
+    device: &str,
     paused: bool,
+    max_memory_bytes: u64,
 ) -> Result<Option<LeaseResponse>, String> {
     let resp = client
-        .post_json("/work/lease", &LeaseRequest { worker, paused })
+        .post_json(
+            "/work/lease",
+            &LeaseRequest {
+                worker,
+                device,
+                paused,
+                max_memory_bytes,
+            },
+        )
         .await
         .map_err(|err| err.to_string())?;
     match resp.status {
@@ -461,14 +645,14 @@ async fn lease_once(
 async fn ensure_wasm(
     client: &HttpClient,
     cache: &mut BTreeMap<String, Vec<u8>>,
+    path: &str,
     expected_sha256: &str,
 ) -> Result<Vec<u8>, String> {
     if let Some(bytes) = cache.get(expected_sha256) {
         return Ok(bytes.clone());
     }
 
-    let path = format!("/wasm/{expected_sha256}");
-    let resp = client.get(&path).await.map_err(|err| err.to_string())?;
+    let resp = client.get(path).await.map_err(|err| err.to_string())?;
     if resp.status != 200 {
         return Err(format!("wasm download returned status {}", resp.status));
     }
@@ -481,6 +665,26 @@ async fn ensure_wasm(
     }
 
     cache.insert(expected_sha256.to_owned(), resp.body.clone());
+    Ok(resp.body)
+}
+
+async fn fetch_input(
+    client: &HttpClient,
+    job_id: u64,
+    task_id: u64,
+    expected_sha256: &str,
+) -> Result<Vec<u8>, String> {
+    let path = format!("/jobs/{job_id}/inputs/{task_id}");
+    let resp = client.get(&path).await.map_err(|err| err.to_string())?;
+    if resp.status != 200 {
+        return Err(format!("input download returned status {}", resp.status));
+    }
+    let actual = sha256_hex(&resp.body);
+    if actual != expected_sha256 {
+        return Err(format!(
+            "input SHA-256 mismatch: expected {expected_sha256}, got {actual}"
+        ));
+    }
     Ok(resp.body)
 }
 
@@ -533,8 +737,8 @@ async fn heartbeat_loop(
 async fn run_pause_and_sandbox(
     config: &WorkerConfig,
     wasm: Vec<u8>,
-    seed: u64,
-    block: u64,
+    input: Vec<u8>,
+    limits: Limits,
     mut gone_rx: watch::Receiver<bool>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> ComputeOutcome {
@@ -553,11 +757,6 @@ async fn run_pause_and_sandbox(
         return ComputeOutcome::Shutdown;
     }
 
-    let mut input = [0u8; 16];
-    input[..8].copy_from_slice(&seed.to_le_bytes());
-    input[8..].copy_from_slice(&block.to_le_bytes());
-    let limits = config.limits;
-
     let handle = tokio::task::spawn_blocking(move || orbit_sandbox::run(&wasm, &input, limits));
     let join_res = tokio::select! {
         res = handle => res,
@@ -566,15 +765,102 @@ async fn run_pause_and_sandbox(
     };
 
     match join_res {
-        Ok(Ok(output)) => match <[u8; 8]>::try_from(output.bytes.as_slice()) {
-            Ok(bytes) => ComputeOutcome::Hits(u64::from_le_bytes(bytes)),
-            Err(_) => ComputeOutcome::Failed(format!(
-                "expected 8 output bytes, got {}",
-                output.bytes.len()
-            )),
-        },
+        Ok(Ok(output)) => ComputeOutcome::Bytes(output.bytes),
         Ok(Err(err)) => ComputeOutcome::Failed(format!("{err:?}")),
         Err(err) => ComputeOutcome::Failed(format!("sandbox task panicked: {err}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_output_with_retry(
+    client: &HttpClient,
+    name: &str,
+    device: &str,
+    job_id: u64,
+    attempt_id: u64,
+    block: u64,
+    bytes: &[u8],
+    max_backoff: Duration,
+    server_lost: &mut bool,
+    mut gone_rx: watch::Receiver<bool>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> SubmitOutcome {
+    let path = format!("/work/{job_id}/{attempt_id}/output");
+    let mut backoff = Duration::from_secs(1);
+
+    loop {
+        if *shutdown.borrow() {
+            return SubmitOutcome::Shutdown;
+        }
+        if *gone_rx.borrow() {
+            log_line(
+                name,
+                format!(
+                    "dropped block {block} (job {job_id} attempt {attempt_id}): server returned 410"
+                ),
+            );
+            return SubmitOutcome::Dropped;
+        }
+
+        match client.post_bytes_with_device(&path, bytes, device).await {
+            Ok(resp) if resp.status == 200 => {
+                if *server_lost {
+                    *server_lost = false;
+                    log_line(name, "reconnected to server");
+                }
+                return SubmitOutcome::Accepted;
+            }
+            Ok(resp) if matches!(resp.status, 403 | 409 | 410) => {
+                if *server_lost {
+                    *server_lost = false;
+                    log_line(name, "reconnected to server");
+                }
+                log_line(
+                    name,
+                    format!(
+                        "dropped block {block} (job {job_id} attempt {attempt_id}): server returned {}",
+                        resp.status
+                    ),
+                );
+                return SubmitOutcome::Dropped;
+            }
+            Ok(resp) => {
+                if !*server_lost {
+                    *server_lost = true;
+                    log_line(
+                        name,
+                        format!(
+                            "lost server (output status {}); retrying block {block} in {backoff:?}",
+                            resp.status
+                        ),
+                    );
+                }
+            }
+            Err(err) => {
+                if !*server_lost {
+                    *server_lost = true;
+                    log_line(
+                        name,
+                        format!("lost server ({err}); retrying block {block} in {backoff:?}"),
+                    );
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = wait_true(&mut gone_rx) => {
+                log_line(
+                    name,
+                    format!(
+                        "dropped block {block} (job {job_id} attempt {attempt_id}): server returned 410"
+                    ),
+                );
+                return SubmitOutcome::Dropped;
+            }
+            _ = wait_true(shutdown) => return SubmitOutcome::Shutdown,
+        }
+        backoff = next_backoff(backoff, max_backoff);
     }
 }
 
@@ -674,6 +960,22 @@ async fn submit_with_retry(
 async fn abandon_best_effort(client: &HttpClient, job_id: u64, attempt_id: u64) {
     let path = format!("/work/{job_id}/{attempt_id}/abandon");
     let _ = tokio::time::timeout(Duration::from_millis(1200), client.post_empty(&path)).await;
+}
+
+async fn report_fail_best_effort(
+    client: &HttpClient,
+    job_id: u64,
+    attempt_id: u64,
+    device: &str,
+    reason: &str,
+) {
+    let path = format!("/work/{job_id}/{attempt_id}/fail");
+    let body = FailRequest { reason, device };
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1200),
+        client.post_json_with_device(&path, &body, device),
+    )
+    .await;
 }
 
 async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {

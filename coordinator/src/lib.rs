@@ -6,19 +6,23 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
-use axum::extract::{Path as AxumPath, Request, State as AxumState};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State as AxumState};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use orbit_core::{
     AttemptId, AttemptState, Event, JobId, JobState, MAX_ATTEMPTS_PER_TASK, ResultDigest, TaskId,
     TaskState,
 };
 use orbit_sandbox::Limits;
-use orbit_storage::{EventStore, JobHandle, JobSettings, StorageError};
+use orbit_storage::{
+    EventStore, GenericJobSettings, JobHandle, JobSettings, StorageError, TaskFailure,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -29,6 +33,30 @@ pub const SAMPLES_PER_BLOCK: u64 = 1_000_000;
 pub const MIN_BLOCKS_PER_JOB: u64 = 1;
 /// Maximum allowed blocks per job.
 pub const MAX_BLOCKS_PER_JOB: u64 = 1_000;
+/// Maximum allowed WebAssembly module size (5 MiB).
+pub const MAX_MODULE_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum allowed single input size for generic jobs (1 MiB).
+pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
+/// Maximum allowed total input size across a generic job (50 MiB).
+pub const MAX_TOTAL_INPUT_BYTES: usize = 50 * 1024 * 1024;
+/// Explicit HTTP body limit for `POST /jobs` (fits 50 MiB base64 JSON).
+pub const MAX_JOBS_BODY_BYTES: usize = 70 * 1024 * 1024;
+/// Explicit HTTP body limit for small JSON control endpoints.
+pub const CONTROL_BODY_LIMIT: usize = 64 * 1024;
+/// Server maximum fuel budget per generic task.
+pub const MAX_FUEL_PER_TASK: u64 = 5_000_000_000;
+/// Default memory limit per generic task (16 MiB).
+pub const DEFAULT_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
+/// Server maximum memory limit per generic task (512 MiB).
+pub const MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+/// Server maximum output size per generic task (16 MiB).
+pub const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+/// Fail a generic job after this many distinct devices fail a task.
+pub const DISTINCT_DEVICE_FAILURE_LIMIT: usize = 3;
+/// Fail a generic job after this many total attempt failures on a task.
+pub const TOTAL_TASK_FAILURE_LIMIT: usize = 10;
+/// HTTP header carrying the shared device name for a worker's threads.
+pub const DEVICE_HEADER: &str = "x-orbit-device";
 /// Default attempt lease duration.
 pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(30);
 /// Maximum number of jobs returned by `GET /jobs`.
@@ -68,13 +96,28 @@ pub struct Coordinator {
     audit_picker: RandomState,
 }
 
+enum JobKind {
+    MonteCarlo(JobSettings),
+    Generic(GenericJobSettings),
+}
+
+impl JobKind {
+    fn required_memory_bytes(&self) -> u64 {
+        match self {
+            Self::MonteCarlo(_) => DEFAULT_MEMORY_BYTES,
+            Self::Generic(s) => s.memory_bytes,
+        }
+    }
+}
+
 struct JobEntry {
     handle: JobHandle,
-    settings: JobSettings,
+    kind: JobKind,
     next_attempt_id: u64,
 }
 
 struct WorkerEntry {
+    device: String,
     last_seen: Instant,
     current_job: Option<u64>,
     current_block: Option<u64>,
@@ -86,16 +129,43 @@ struct CoordinatorInner {
     deadlines: BTreeMap<(JobId, AttemptId), Instant>,
     workers: BTreeMap<String, WorkerEntry>,
     attempt_workers: BTreeMap<(JobId, AttemptId), String>,
+    attempt_devices: BTreeMap<(JobId, AttemptId), String>,
+    task_failures: BTreeMap<JobId, Vec<TaskFailure>>,
     next_job_id: u64,
-    /// Workers caught sending a false result (kept in memory only).
-    blocked: BTreeSet<String>,
+    /// Devices caught sending a false result (kept in memory only).
+    blocked_devices: BTreeSet<String>,
 }
 
-/// Request body for `POST /jobs`.
+/// Request body for `POST /jobs` (Monte Carlo).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateJobRequest {
     pub seed: u64,
     pub blocks: u64,
+}
+
+/// Request body for `POST /jobs` (generic WebAssembly job).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGenericJobRequest {
+    pub module: String,
+    pub inputs: Vec<String>,
+    pub fuel: u64,
+    pub output_bytes: u64,
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
+}
+
+/// Body accepted by `POST /jobs` (Monte Carlo or generic WebAssembly).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CreateJobBody {
+    MonteCarlo(CreateJobRequest),
+    Generic(CreateGenericJobRequest),
+}
+
+/// Response body for `POST /modules`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadModuleResponse {
+    pub sha256: String,
 }
 
 /// Response body for `POST /jobs`.
@@ -112,6 +182,10 @@ pub struct JobStatusResponse {
     pub committed_tasks: usize,
     pub total_tasks: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hits: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub samples: Option<u64>,
@@ -123,6 +197,7 @@ pub struct JobStatusResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerStatusResponse {
     pub name: String,
+    pub device: String,
     pub last_seen_secs: u64,
     pub current_job: Option<u64>,
     pub current_block: Option<u64>,
@@ -136,14 +211,20 @@ pub struct LeaseRequest {
     pub worker: String,
 }
 
-/// What a worker actually sends: the request, plus its pause state.
+/// What a worker actually sends: the request, plus device/pause/memory limits.
 #[derive(Deserialize)]
 struct LeaseBody {
     #[serde(flatten)]
     request: LeaseRequest,
+    /// Shared device identifier across `--threads` on one laptop.
+    #[serde(default)]
+    device: Option<String>,
     /// Set when the owner's limits are holding the worker back.
     #[serde(default)]
     paused: bool,
+    /// Local memory cap enforced by the worker (cannot be raised remotely).
+    #[serde(default)]
+    max_memory_bytes: Option<u64>,
 }
 
 /// Response body for `POST /work/lease`.
@@ -152,11 +233,35 @@ pub struct LeaseResponse {
     pub job_id: u64,
     pub task_id: u64,
     pub attempt_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub seed: u64,
     pub block: u64,
     pub wasm_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
     pub lease_secs: u64,
     pub heartbeat_secs: u64,
+}
+
+/// Request body for `POST /work/{job}/{attempt}/fail`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailRequest {
+    pub reason: String,
+    #[serde(default)]
+    pub device: Option<String>,
+}
+
+/// Response body for `POST /work/{job}/{attempt}/fail`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailResponse {
+    pub status: String,
 }
 
 /// Response body for `POST /work/{job}/{attempt}/heartbeat`.
@@ -196,9 +301,11 @@ pub struct ErrorBody {
 pub enum CoordinatorError {
     MissingToken,
     BadRequest(String),
+    Forbidden(String),
     NotFound(String),
     Conflict(String),
     Gone(String),
+    PayloadTooLarge(String),
     Storage(StorageError),
     Io(std::io::Error),
 }
@@ -210,9 +317,11 @@ impl std::fmt::Display for CoordinatorError {
                 f.write_str("ORBIT_TOKEN environment variable must be set and non-empty")
             }
             Self::BadRequest(msg) => write!(f, "bad request: {msg}"),
+            Self::Forbidden(msg) => write!(f, "forbidden: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::Gone(msg) => write!(f, "gone: {msg}"),
+            Self::PayloadTooLarge(msg) => write!(f, "payload too large: {msg}"),
             Self::Storage(err) => write!(f, "storage error: {err}"),
             Self::Io(err) => write!(f, "io error: {err}"),
         }
@@ -238,9 +347,11 @@ impl IntoResponse for CoordinatorError {
         let status = match self {
             Self::MissingToken => StatusCode::INTERNAL_SERVER_ERROR,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Gone(_) => StatusCode::GONE,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Storage(_) | Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = ErrorBody {
@@ -271,11 +382,26 @@ impl Coordinator {
         let job_ids = store.list_jobs().await?;
         let mut jobs = BTreeMap::new();
         let mut deadlines = BTreeMap::new();
+        let mut attempt_workers = BTreeMap::new();
+        let mut attempt_devices = BTreeMap::new();
+        let mut task_failures = BTreeMap::new();
         let mut next_job_id = 1u64;
 
         for job_id in job_ids {
             let mut handle = store.open_job(job_id).await?;
-            let settings = store.load_job_settings(job_id).await?;
+            let kind = match store.load_generic_job_settings(job_id).await? {
+                Some(settings) => JobKind::Generic(settings),
+                None => JobKind::MonteCarlo(store.load_job_settings(job_id).await?),
+            };
+
+            let failures = store.load_task_failures(job_id).await?;
+            if !failures.is_empty() {
+                task_failures.insert(job_id, failures);
+            }
+            for (attempt_id, worker, device) in store.load_attempt_leases(job_id).await? {
+                attempt_workers.insert((job_id, attempt_id), worker);
+                attempt_devices.insert((job_id, attempt_id), device);
+            }
 
             match handle.state().job() {
                 JobState::Draft | JobState::Ready => {
@@ -331,7 +457,7 @@ impl Coordinator {
                 job_id,
                 JobEntry {
                     handle,
-                    settings,
+                    kind,
                     next_attempt_id,
                 },
             );
@@ -342,9 +468,11 @@ impl Coordinator {
                 jobs,
                 deadlines,
                 workers: BTreeMap::new(),
-                attempt_workers: BTreeMap::new(),
+                attempt_workers,
+                attempt_devices,
+                task_failures,
                 next_job_id,
-                blocked: BTreeSet::new(),
+                blocked_devices: BTreeSet::new(),
             })),
             store,
             token: Arc::from(token),
@@ -359,58 +487,109 @@ impl Coordinator {
         Ok(coordinator)
     }
 
-    /// Returns the lowercase hex SHA-256 of the loaded Monte Carlo `.wasm` file.
     /// Percentage of results the coordinator recomputes itself (0 = off).
     pub fn with_audit_percent(mut self, percent: u8) -> Self {
         self.audit_percent = percent.min(100);
         self
     }
 
-    /// The true value of a block, if this result was picked for checking.
-    async fn audit_value(
+    /// Recomputes a result if picked for spot checking.
+    /// Returns `AuditOutcome::Failed` if the sandbox traps, runs out of fuel, or produces no output.
+    async fn audit_bytes(
         &self,
         job_id: JobId,
         attempt_id: AttemptId,
-    ) -> Result<Option<u64>, CoordinatorError> {
+    ) -> Result<AuditOutcome, CoordinatorError> {
         let roll = self.audit_picker.hash_one((job_id.0, attempt_id.0)) % 100;
         if roll >= u64::from(self.audit_percent) {
-            return Ok(None);
+            return Ok(AuditOutcome::Skip);
         }
-        let input = {
+
+        enum AuditWork {
+            MonteCarlo {
+                input: Vec<u8>,
+            },
+            Generic {
+                module_sha256: String,
+                task_id: TaskId,
+                limits: Limits,
+            },
+        }
+
+        let work = {
             let inner = self.inner.lock().await;
             let Some(entry) = inner.jobs.get(&job_id) else {
-                return Ok(None);
+                return Ok(AuditOutcome::Skip);
             };
             let Some(attempt) = entry.handle.state().attempt(attempt_id) else {
-                return Ok(None);
+                return Ok(AuditOutcome::Skip);
             };
             if !attempt.state().is_open() {
-                return Ok(None);
+                return Ok(AuditOutcome::Skip);
             }
-            if entry.settings.wasm_sha256.as_str() != &*self.wasm_sha256 {
-                return Err(CoordinatorError::Conflict(
-                    "job uses a different computing file".to_owned(),
-                ));
+            match &entry.kind {
+                JobKind::MonteCarlo(settings) => {
+                    if settings.wasm_sha256.as_str() != &*self.wasm_sha256 {
+                        return Err(CoordinatorError::Conflict(
+                            "job uses a different computing file".to_owned(),
+                        ));
+                    }
+                    let block = attempt.task_id().0 - 1;
+                    AuditWork::MonteCarlo {
+                        input: [settings.seed.to_le_bytes(), block.to_le_bytes()].concat(),
+                    }
+                }
+                JobKind::Generic(settings) => AuditWork::Generic {
+                    module_sha256: settings.module_sha256.clone(),
+                    task_id: attempt.task_id(),
+                    limits: Limits {
+                        fuel: settings.fuel,
+                        memory_bytes: settings.memory_bytes as usize,
+                        output_bytes: settings.output_bytes as usize,
+                    },
+                },
             }
-            let block = attempt.task_id().0 - 1;
-            [entry.settings.seed.to_le_bytes(), block.to_le_bytes()].concat()
         };
+
+        let (wasm, input, limits) = match work {
+            AuditWork::MonteCarlo { input } => (
+                self.wasm_bytes.to_vec(),
+                input,
+                Limits {
+                    fuel: 500_000_000,
+                    memory_bytes: 16 << 20,
+                    output_bytes: 1 << 10,
+                },
+            ),
+            AuditWork::Generic {
+                module_sha256,
+                task_id,
+                limits,
+            } => {
+                let Some(wasm) = self.store.load_module(&module_sha256).await? else {
+                    return Ok(AuditOutcome::Failed(format!(
+                        "missing module {module_sha256}"
+                    )));
+                };
+                let Some(input) = self.store.load_task_input(job_id, task_id).await? else {
+                    return Ok(AuditOutcome::Failed(format!(
+                        "missing input for task {}",
+                        task_id.0
+                    )));
+                };
+                (wasm, input.bytes, limits)
+            }
+        };
+
         // Recompute outside the lock so heartbeats are not held up.
-        let wasm = self.wasm_bytes.clone();
-        let limits = Limits {
-            fuel: 500_000_000,
-            memory_bytes: 16 << 20,
-            output_bytes: 1 << 10,
-        };
-        let output = tokio::task::spawn_blocking(move || orbit_sandbox::run(&wasm, &input, limits))
+        let result = tokio::task::spawn_blocking(move || orbit_sandbox::run(&wasm, &input, limits))
             .await
-            .map_err(|err| std::io::Error::other(err.to_string()))?
-            .map_err(|err| std::io::Error::other(format!("check failed: {err:?}")))?;
-        let bytes = output
-            .bytes
-            .try_into()
-            .map_err(|_| std::io::Error::other("check returned the wrong size"))?;
-        Ok(Some(u64::from_le_bytes(bytes)))
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+
+        match result {
+            Ok(output) => Ok(AuditOutcome::Expected(output.bytes)),
+            Err(err) => Ok(AuditOutcome::Failed(format!("spot check failed: {err:?}"))),
+        }
     }
 
     pub fn wasm_sha256(&self) -> &str {
@@ -423,19 +602,51 @@ impl Coordinator {
     }
 
     /// Builds the `axum` router. Only `GET /` is public; every other route
-    /// requires the bearer token.
+    /// requires the bearer token. Explicit body limits protect every write route.
     pub fn router(&self) -> Router {
         let protected = Router::new()
-            .route("/jobs", post(handle_create_job).get(handle_list_jobs))
+            .route(
+                "/modules",
+                post(handle_upload_module).layer(DefaultBodyLimit::max(MAX_MODULE_BYTES)),
+            )
+            .route("/modules/{sha256}", get(handle_get_module))
+            .route(
+                "/jobs",
+                post(handle_create_job)
+                    .layer(DefaultBodyLimit::max(MAX_JOBS_BODY_BYTES))
+                    .get(handle_list_jobs),
+            )
             .route("/jobs/{id}", get(handle_get_job))
-            .route("/jobs/{id}/cancel", post(handle_cancel_job))
+            .route(
+                "/jobs/{id}/cancel",
+                post(handle_cancel_job).layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT)),
+            )
+            .route("/jobs/{id}/inputs/{task}", get(handle_get_task_input))
+            .route("/jobs/{id}/results/{task}", get(handle_get_task_result))
             .route("/workers", get(handle_list_workers))
-            .route("/work/lease", post(handle_lease_work))
-            .route("/work/{job}/{attempt}/heartbeat", post(handle_heartbeat))
-            .route("/work/{job}/{attempt}/result", post(handle_submit_result))
+            .route(
+                "/work/lease",
+                post(handle_lease_work).layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT)),
+            )
+            .route(
+                "/work/{job}/{attempt}/heartbeat",
+                post(handle_heartbeat).layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT)),
+            )
+            .route(
+                "/work/{job}/{attempt}/result",
+                post(handle_submit_result).layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT)),
+            )
+            .route(
+                "/work/{job}/{attempt}/output",
+                post(handle_submit_output).layer(DefaultBodyLimit::max(MAX_OUTPUT_BYTES as usize)),
+            )
+            .route(
+                "/work/{job}/{attempt}/fail",
+                post(handle_fail_attempt).layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT)),
+            )
             .route(
                 "/work/{job}/{attempt}/abandon",
-                post(handle_abandon_attempt),
+                post(handle_abandon_attempt).layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT)),
             )
             .route("/wasm/{sha256}", get(handle_get_wasm))
             .layer(middleware::from_fn_with_state(
@@ -541,7 +752,7 @@ impl Coordinator {
             .collect();
 
         for job_id in unfinished_jobs {
-            if let Err(err) = run_post_change_checks_for_job(&mut inner, job_id).await
+            if let Err(err) = run_post_change_checks_for_job(&self.store, &mut inner, job_id).await
                 && first_err.is_none()
             {
                 first_err = Some(err);
@@ -554,7 +765,86 @@ impl Coordinator {
         }
     }
 
-    /// Creates a job with one task per block and advances it to `RUNNING`.
+    /// Validates and stores a WebAssembly module (max 5 MiB, only `orbit.*` imports).
+    pub async fn upload_module(
+        &self,
+        bytes: &[u8],
+    ) -> Result<UploadModuleResponse, CoordinatorError> {
+        if bytes.len() > MAX_MODULE_BYTES {
+            return Err(CoordinatorError::PayloadTooLarge(format!(
+                "module size {} exceeds limit ({MAX_MODULE_BYTES})",
+                bytes.len()
+            )));
+        }
+        let owned = bytes.to_vec();
+        tokio::task::spawn_blocking(move || orbit_sandbox::validate_module(&owned))
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?
+            .map_err(|err| CoordinatorError::BadRequest(format!("invalid module: {err:?}")))?;
+
+        let sha256 = sha256_hex(bytes);
+        self.store.save_module(&sha256, bytes).await?;
+        Ok(UploadModuleResponse { sha256 })
+    }
+
+    /// Loads a stored WebAssembly module by SHA-256.
+    pub async fn get_module(&self, sha256: &str) -> Result<Option<Vec<u8>>, CoordinatorError> {
+        Ok(self.store.load_module(sha256).await?)
+    }
+
+    /// Loads stored input bytes for a task of a generic job.
+    pub async fn get_task_input(
+        &self,
+        job_id: JobId,
+        task_id: TaskId,
+    ) -> Result<Option<Vec<u8>>, CoordinatorError> {
+        Ok(self
+            .store
+            .load_task_input(job_id, task_id)
+            .await?
+            .map(|input| input.bytes))
+    }
+
+    /// Loads committed result bytes for a task, verifying the digest matches.
+    pub async fn get_task_result(
+        &self,
+        job_id: JobId,
+        task_id: TaskId,
+    ) -> Result<Option<Vec<u8>>, CoordinatorError> {
+        let committed = {
+            let inner = self.inner.lock().await;
+            let Some(entry) = inner.jobs.get(&job_id) else {
+                return Ok(None);
+            };
+            let Some(task) = entry.handle.state().task(task_id) else {
+                return Ok(None);
+            };
+            let Some(committed) = task.committed() else {
+                return Ok(None);
+            };
+            *committed
+        };
+
+        let Some(stored) = self
+            .store
+            .load_result(job_id, committed.attempt_id())
+            .await?
+        else {
+            return Err(CoordinatorError::NotFound(format!(
+                "missing saved result for job {} task {}",
+                job_id.0, task_id.0
+            )));
+        };
+        if sha256_bytes(&stored.bytes) != committed.digest().0 {
+            return Err(CoordinatorError::Conflict(format!(
+                "result hash mismatch for job {} task {}",
+                job_id.0, task_id.0
+            )));
+        }
+        Ok(Some(stored.bytes))
+    }
+
+    /// Creates a Monte Carlo job with one task per block and advances it to `RUNNING`.
     pub async fn create_job(&self, req: CreateJobRequest) -> Result<JobId, CoordinatorError> {
         if !(MIN_BLOCKS_PER_JOB..=MAX_BLOCKS_PER_JOB).contains(&req.blocks) {
             return Err(CoordinatorError::BadRequest(format!(
@@ -594,7 +884,109 @@ impl Coordinator {
             job_id,
             JobEntry {
                 handle,
-                settings,
+                kind: JobKind::MonteCarlo(settings),
+                next_attempt_id: 1,
+            },
+        );
+        Ok(job_id)
+    }
+
+    /// Creates a generic WebAssembly job with 1..=1000 inputs and advances it to `RUNNING`.
+    pub async fn create_generic_job(
+        &self,
+        req: CreateGenericJobRequest,
+    ) -> Result<JobId, CoordinatorError> {
+        if !(MIN_BLOCKS_PER_JOB..=MAX_BLOCKS_PER_JOB).contains(&(req.inputs.len() as u64)) {
+            return Err(CoordinatorError::BadRequest(format!(
+                "inputs must contain between {MIN_BLOCKS_PER_JOB} and {MAX_BLOCKS_PER_JOB} items"
+            )));
+        }
+        if req.fuel == 0 || req.fuel > MAX_FUEL_PER_TASK {
+            return Err(CoordinatorError::BadRequest(format!(
+                "fuel must be between 1 and {MAX_FUEL_PER_TASK}"
+            )));
+        }
+        if req.output_bytes > MAX_OUTPUT_BYTES {
+            return Err(CoordinatorError::BadRequest(format!(
+                "output_bytes must be at most {MAX_OUTPUT_BYTES}"
+            )));
+        }
+        let memory_bytes = req.memory_bytes.unwrap_or(DEFAULT_MEMORY_BYTES);
+        if memory_bytes == 0 || memory_bytes > MAX_MEMORY_BYTES {
+            return Err(CoordinatorError::BadRequest(format!(
+                "memory_bytes must be between 1 and {MAX_MEMORY_BYTES}"
+            )));
+        }
+
+        if self.store.load_module(&req.module).await?.is_none() {
+            return Err(CoordinatorError::NotFound(format!(
+                "module {} not found",
+                req.module
+            )));
+        }
+
+        let mut decoded_inputs = Vec::with_capacity(req.inputs.len());
+        let mut total_bytes = 0usize;
+        for (idx, encoded) in req.inputs.iter().enumerate() {
+            let bytes = BASE64.decode(encoded).map_err(|err| {
+                CoordinatorError::BadRequest(format!("input {} invalid base64: {err}", idx + 1))
+            })?;
+            if bytes.len() > MAX_INPUT_BYTES {
+                return Err(CoordinatorError::PayloadTooLarge(format!(
+                    "input {} size {} exceeds limit ({MAX_INPUT_BYTES})",
+                    idx + 1,
+                    bytes.len()
+                )));
+            }
+            total_bytes = total_bytes.checked_add(bytes.len()).ok_or_else(|| {
+                CoordinatorError::PayloadTooLarge("total inputs overflow".to_owned())
+            })?;
+            if total_bytes > MAX_TOTAL_INPUT_BYTES {
+                return Err(CoordinatorError::PayloadTooLarge(format!(
+                    "total input size {total_bytes} exceeds limit ({MAX_TOTAL_INPUT_BYTES})"
+                )));
+            }
+            let sha256 = sha256_hex(&bytes);
+            decoded_inputs.push((sha256, bytes));
+        }
+
+        let mut inner = self.inner.lock().await;
+        let job_id = JobId(inner.next_job_id);
+        inner.next_job_id = inner.next_job_id.saturating_add(1);
+
+        let settings = GenericJobSettings {
+            module_sha256: req.module,
+            task_count: decoded_inputs.len() as u64,
+            fuel: req.fuel,
+            output_bytes: req.output_bytes,
+            memory_bytes,
+            failure_reason: None,
+        };
+
+        let mut handle = self
+            .store
+            .create_generic_job(job_id, &settings, &decoded_inputs)
+            .await?;
+
+        for task_num in 1..=settings.task_count {
+            apply_event_or_reload(
+                &mut handle,
+                Event::AddTask {
+                    task_id: TaskId(task_num),
+                    deps: vec![],
+                },
+            )
+            .await?;
+        }
+        apply_event_or_reload(&mut handle, Event::JobReady).await?;
+        apply_event_or_reload(&mut handle, Event::JobStart).await?;
+
+        debug_assert_eq!(handle.state().job(), JobState::Running);
+        inner.jobs.insert(
+            job_id,
+            JobEntry {
+                handle,
+                kind: JobKind::Generic(settings),
                 next_attempt_id: 1,
             },
         );
@@ -619,10 +1011,11 @@ impl Coordinator {
             .iter()
             .map(|(name, entry)| WorkerStatusResponse {
                 name: name.clone(),
+                device: entry.device.clone(),
                 last_seen_secs: now.saturating_duration_since(entry.last_seen).as_secs(),
                 current_job: entry.current_job,
                 current_block: entry.current_block,
-                blocked: inner.blocked.contains(name),
+                blocked: inner.blocked_devices.contains(&entry.device),
                 paused: entry.paused,
             })
             .collect()
@@ -651,47 +1044,63 @@ impl Coordinator {
             .filter(|task| task.state() == TaskState::Committed)
             .count();
 
-        let (hits, samples, pi) = if state.job() == JobState::Succeeded {
-            let mut total_hits = 0u64;
-            for task in state.tasks().values() {
-                let committed = task.committed().ok_or_else(|| {
-                    CoordinatorError::Conflict("succeeded job has uncommitted task".to_owned())
-                })?;
-                let stored = self
-                    .store
-                    .load_result(job_id, committed.attempt_id())
-                    .await?
-                    .ok_or_else(|| {
-                        CoordinatorError::NotFound(format!(
-                            "missing saved result for job {} attempt {}",
-                            job_id.0,
-                            committed.attempt_id().0
-                        ))
-                    })?;
-                let actual_digest = sha256_bytes(&stored.bytes);
-                if actual_digest != committed.digest().0 {
-                    return Err(CoordinatorError::Conflict(format!(
-                        "result hash mismatch for job {} attempt {}",
-                        job_id.0,
-                        committed.attempt_id().0
-                    )));
-                }
-                let bytes: [u8; 8] = stored.bytes.try_into().map_err(|_| {
-                    CoordinatorError::Conflict(format!(
-                        "result bytes length invalid for job {} attempt {}",
-                        job_id.0,
-                        committed.attempt_id().0
-                    ))
-                })?;
-                total_hits = total_hits
-                    .checked_add(u64::from_le_bytes(bytes))
-                    .ok_or_else(|| CoordinatorError::Conflict("hit sum overflow".to_owned()))?;
+        let (kind, failure_reason, hits, samples, pi) = match &entry.kind {
+            JobKind::MonteCarlo(settings) => {
+                let (hits, samples, pi) = if state.job() == JobState::Succeeded {
+                    let mut total_hits = 0u64;
+                    for task in state.tasks().values() {
+                        let committed = task.committed().ok_or_else(|| {
+                            CoordinatorError::Conflict(
+                                "succeeded job has uncommitted task".to_owned(),
+                            )
+                        })?;
+                        let stored = self
+                            .store
+                            .load_result(job_id, committed.attempt_id())
+                            .await?
+                            .ok_or_else(|| {
+                                CoordinatorError::NotFound(format!(
+                                    "missing saved result for job {} attempt {}",
+                                    job_id.0,
+                                    committed.attempt_id().0
+                                ))
+                            })?;
+                        let actual_digest = sha256_bytes(&stored.bytes);
+                        if actual_digest != committed.digest().0 {
+                            return Err(CoordinatorError::Conflict(format!(
+                                "result hash mismatch for job {} attempt {}",
+                                job_id.0,
+                                committed.attempt_id().0
+                            )));
+                        }
+                        let bytes: [u8; 8] = stored.bytes.try_into().map_err(|_| {
+                            CoordinatorError::Conflict(format!(
+                                "result bytes length invalid for job {} attempt {}",
+                                job_id.0,
+                                committed.attempt_id().0
+                            ))
+                        })?;
+                        total_hits = total_hits
+                            .checked_add(u64::from_le_bytes(bytes))
+                            .ok_or_else(|| {
+                                CoordinatorError::Conflict("hit sum overflow".to_owned())
+                            })?;
+                    }
+                    let total_samples = settings.blocks * SAMPLES_PER_BLOCK;
+                    let pi = 4.0 * total_hits as f64 / total_samples as f64;
+                    (Some(total_hits), Some(total_samples), Some(pi))
+                } else {
+                    (None, None, None)
+                };
+                (Some("montecarlo".to_owned()), None, hits, samples, pi)
             }
-            let total_samples = entry.settings.blocks * SAMPLES_PER_BLOCK;
-            let pi = 4.0 * total_hits as f64 / total_samples as f64;
-            (Some(total_hits), Some(total_samples), Some(pi))
-        } else {
-            (None, None, None)
+            JobKind::Generic(settings) => (
+                Some("generic".to_owned()),
+                settings.failure_reason.clone(),
+                None,
+                None,
+                None,
+            ),
         };
 
         Ok(JobStatusResponse {
@@ -699,6 +1108,8 @@ impl Coordinator {
             status: state.job().to_string(),
             committed_tasks,
             total_tasks,
+            kind,
+            failure_reason,
             hits,
             samples,
             pi,
@@ -737,18 +1148,24 @@ impl Coordinator {
         self.get_job(job_id).await
     }
 
-    /// Leases the lowest-ID `PENDING` task from the lowest-ID `RUNNING` job.
     /// Records a worker that is alive but taking no work.
-    pub async fn mark_paused(&self, worker: &str, now: Instant) -> Result<(), CoordinatorError> {
+    pub async fn mark_paused(
+        &self,
+        worker: &str,
+        device: Option<&str>,
+        now: Instant,
+    ) -> Result<(), CoordinatorError> {
         if worker.trim().is_empty() {
             return Err(CoordinatorError::BadRequest(
                 "worker name must not be empty".to_owned(),
             ));
         }
+        let device = device.filter(|d| !d.trim().is_empty()).unwrap_or(worker);
         let mut inner = self.inner.lock().await;
         inner.workers.insert(
             worker.to_owned(),
             WorkerEntry {
+                device: device.to_owned(),
                 last_seen: now,
                 current_job: None,
                 current_block: None,
@@ -758,9 +1175,24 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Leases the lowest-ID `PENDING` task from the lowest-ID `RUNNING` job
+    /// using the worker name as its device and no memory cap filter.
     pub async fn lease_work(
         &self,
         worker: &str,
+        now: Instant,
+    ) -> Result<Option<LeaseResponse>, CoordinatorError> {
+        self.lease_work_with_limits(worker, worker, None, now).await
+    }
+
+    /// Leases the lowest-ID `PENDING` task from the lowest-ID `RUNNING` job
+    /// that fits within the worker's local `max_memory_bytes` cap and whose
+    /// `device` is not blocked.
+    pub async fn lease_work_with_limits(
+        &self,
+        worker: &str,
+        device: &str,
+        max_memory_bytes: Option<u64>,
         now: Instant,
     ) -> Result<Option<LeaseResponse>, CoordinatorError> {
         if worker.trim().is_empty() {
@@ -768,19 +1200,33 @@ impl Coordinator {
                 "worker name must not be empty".to_owned(),
             ));
         }
+        let device = if device.trim().is_empty() {
+            worker
+        } else {
+            device
+        };
 
         let mut inner = self.inner.lock().await;
-        if inner.blocked.contains(worker) {
+        if inner.blocked_devices.contains(device) {
             if let Some(w) = inner.workers.get_mut(worker) {
                 w.last_seen = now;
+                w.device = device.to_owned();
             }
             return Ok(None);
         }
+
         let selected = inner.jobs.iter().find_map(|(&job_id, entry)| {
             if entry.handle.state().job() != JobState::Running {
                 return None;
             }
-            if entry.settings.wasm_sha256 != self.wasm_sha256.as_ref() {
+            if matches!(&entry.kind, JobKind::MonteCarlo(s) if s.wasm_sha256 != self.wasm_sha256.as_ref())
+            {
+                return None;
+            }
+            // A laptop whose own memory limit is too small is never given this task.
+            if let Some(cap) = max_memory_bytes
+                && entry.kind.required_memory_bytes() > cap
+            {
                 return None;
             }
             let task_id = entry
@@ -801,12 +1247,14 @@ impl Coordinator {
                 .workers
                 .entry(worker.to_owned())
                 .and_modify(|w| {
+                    w.device = device.to_owned();
                     w.last_seen = now;
                     w.current_job = None;
                     w.current_block = None;
                     w.paused = false;
                 })
                 .or_insert(WorkerEntry {
+                    device: device.to_owned(),
                     last_seen: now,
                     current_job: None,
                     current_block: None,
@@ -815,10 +1263,20 @@ impl Coordinator {
             return Ok(None);
         };
 
-        let (attempt_id, seed) = {
+        let (attempt_id, lease_info) = {
             let entry = inner.jobs.get_mut(&job_id).expect("selected job exists");
             let attempt_id = AttemptId(entry.next_attempt_id);
-            let seed = entry.settings.seed;
+            let lease_info = match &entry.kind {
+                JobKind::MonteCarlo(s) => (None, s.seed, s.wasm_sha256.clone(), None, None, None),
+                JobKind::Generic(s) => (
+                    Some("generic".to_owned()),
+                    0,
+                    s.module_sha256.clone(),
+                    Some(s.fuel),
+                    Some(s.output_bytes),
+                    Some(s.memory_bytes),
+                ),
+            };
             apply_event_or_reload(
                 &mut entry.handle,
                 Event::LeaseAttempt {
@@ -828,8 +1286,22 @@ impl Coordinator {
             )
             .await?;
             entry.next_attempt_id = entry.next_attempt_id.saturating_add(1);
-            (attempt_id, seed)
+            (attempt_id, lease_info)
         };
+
+        let (kind, seed, wasm_sha256, fuel, output_bytes, memory_bytes) = lease_info;
+        let input_sha256 = if kind.is_some() {
+            self.store
+                .load_task_input(job_id, task_id)
+                .await?
+                .map(|input| input.sha256)
+        } else {
+            None
+        };
+
+        self.store
+            .save_attempt_lease(job_id, attempt_id, worker, device)
+            .await?;
 
         let block = task_id.0 - 1;
         inner
@@ -838,9 +1310,13 @@ impl Coordinator {
         inner
             .attempt_workers
             .insert((job_id, attempt_id), worker.to_owned());
+        inner
+            .attempt_devices
+            .insert((job_id, attempt_id), device.to_owned());
         inner.workers.insert(
             worker.to_owned(),
             WorkerEntry {
+                device: device.to_owned(),
                 last_seen: now,
                 current_job: Some(job_id.0),
                 current_block: Some(block),
@@ -852,9 +1328,14 @@ impl Coordinator {
             job_id: job_id.0,
             task_id: task_id.0,
             attempt_id: attempt_id.0,
+            kind,
             seed,
             block,
-            wasm_sha256: self.wasm_sha256.to_string(),
+            wasm_sha256,
+            input_sha256,
+            fuel,
+            output_bytes,
+            memory_bytes,
             lease_secs: self.config.lease_duration.as_secs(),
             heartbeat_secs: self.config.heartbeat_interval.as_secs(),
         }))
@@ -960,13 +1441,90 @@ impl Coordinator {
             }
         }
 
-        run_post_change_checks_for_job(&mut inner, job_id).await?;
+        run_post_change_checks_for_job(&self.store, &mut inner, job_id).await?;
         Ok(AbandonResponse {
             status: "abandoned".to_owned(),
         })
     }
 
-    /// Validates, hashes, saves bytes first, and commits a block result.
+    /// Reports a deterministic execution failure (`OutOfFuel`, `Trapped`,
+    /// `NoOutput`, output limit exceeded) for a leased attempt.
+    ///
+    /// Accepted only from the `device` holding the attempt. Repeating `/fail`
+    /// for the same attempt succeeds idempotently and counts only once.
+    pub async fn fail_attempt(
+        &self,
+        job_id: JobId,
+        attempt_id: AttemptId,
+        device: &str,
+        reason: &str,
+        now: Instant,
+    ) -> Result<FailResponse, CoordinatorError> {
+        let mut inner = self.inner.lock().await;
+        let (task_id, attempt_state) = {
+            let entry = inner
+                .jobs
+                .get_mut(&job_id)
+                .ok_or_else(|| CoordinatorError::NotFound(format!("job {}", job_id.0)))?;
+            if entry.handle.needs_reload() {
+                entry.handle.reload().await?;
+            }
+            let attempt = entry.handle.state().attempt(attempt_id).ok_or_else(|| {
+                CoordinatorError::NotFound(format!("job {} attempt {}", job_id.0, attempt_id.0))
+            })?;
+            (attempt.task_id(), attempt.state())
+        };
+
+        ensure_attempt_device(&inner, job_id, attempt_id, device)?;
+
+        // Idempotent repeat: if this attempt already recorded a failure, count once.
+        let already_recorded = inner
+            .task_failures
+            .get(&job_id)
+            .is_some_and(|list| list.iter().any(|f| f.attempt_id == attempt_id));
+        if already_recorded {
+            run_post_change_checks_for_job(&self.store, &mut inner, job_id).await?;
+            return Ok(FailResponse {
+                status: "already_failed".to_owned(),
+            });
+        }
+
+        if matches!(
+            attempt_state,
+            AttemptState::Accepted | AttemptState::Superseded | AttemptState::Abandoned
+        ) {
+            return Err(CoordinatorError::Conflict(format!(
+                "attempt {} is already {}",
+                attempt_id.0, attempt_state
+            )));
+        }
+
+        let failure = TaskFailure {
+            task_id,
+            attempt_id,
+            device: device.to_owned(),
+            reason: truncate_reason(reason),
+        };
+
+        // Record the failure before applying state changes so a restart between
+        // recording and failing the job still fails the job on startup / tick().
+        if self.store.record_task_failure(job_id, &failure).await? {
+            inner.task_failures.entry(job_id).or_default().push(failure);
+        }
+
+        if attempt_state != AttemptState::Rejected {
+            advance_attempt_to_rejected(&mut inner, job_id, attempt_id, now).await?;
+        }
+        inner.deadlines.remove(&(job_id, attempt_id));
+        clear_attempt_worker(&mut inner, job_id, attempt_id);
+
+        run_post_change_checks_for_job(&self.store, &mut inner, job_id).await?;
+        Ok(FailResponse {
+            status: "failed".to_owned(),
+        })
+    }
+
+    /// Validates, hashes, saves bytes first, and commits a Monte Carlo block result.
     ///
     /// Repeated uploads with identical bytes resume from the attempt's current
     /// state (or return `200` if already accepted). Repeated uploads with
@@ -983,14 +1541,62 @@ impl Coordinator {
                 "hits {hits} exceeds samples per block ({SAMPLES_PER_BLOCK})"
             )));
         }
+        self.submit_bytes_inner(job_id, attempt_id, &hits.to_le_bytes(), None, now)
+            .await
+    }
 
-        let bytes = hits.to_le_bytes();
-        let digest_bytes = sha256_bytes(&bytes);
+    /// Validates, hashes, saves bytes first, and commits a generic task output.
+    ///
+    /// Accepted only from the `device` holding the attempt. Spot-check traps or
+    /// fuel exhaustion reject and block the device instead of returning `500`.
+    pub async fn submit_output(
+        &self,
+        job_id: JobId,
+        attempt_id: AttemptId,
+        device: &str,
+        bytes: &[u8],
+        now: Instant,
+    ) -> Result<ResultResponse, CoordinatorError> {
+        let max_output = {
+            let inner = self.inner.lock().await;
+            let entry = inner
+                .jobs
+                .get(&job_id)
+                .ok_or_else(|| CoordinatorError::NotFound(format!("job {}", job_id.0)))?;
+            ensure_attempt_device(&inner, job_id, attempt_id, device)?;
+            match &entry.kind {
+                JobKind::Generic(s) => s.output_bytes as usize,
+                JobKind::MonteCarlo(_) => 8,
+            }
+        };
+        if bytes.len() > max_output {
+            return Err(CoordinatorError::BadRequest(format!(
+                "output size {} exceeds limit ({max_output})",
+                bytes.len()
+            )));
+        }
+        self.submit_bytes_inner(job_id, attempt_id, bytes, Some(device), now)
+            .await
+    }
+
+    async fn submit_bytes_inner(
+        &self,
+        job_id: JobId,
+        attempt_id: AttemptId,
+        bytes: &[u8],
+        device_check: Option<&str>,
+        now: Instant,
+    ) -> Result<ResultResponse, CoordinatorError> {
+        let digest_bytes = sha256_bytes(bytes);
         let sha256 = hex::encode(digest_bytes);
         let digest = ResultDigest(digest_bytes);
-        let expected = self.audit_value(job_id, attempt_id).await?;
+        let audit = self.audit_bytes(job_id, attempt_id).await?;
 
         let mut inner = self.inner.lock().await;
+        if let Some(device) = device_check {
+            ensure_attempt_device(&inner, job_id, attempt_id, device)?;
+        }
+
         let (job_state, attempt_state, task_id, task_state) = {
             let entry = inner
                 .jobs
@@ -1056,17 +1662,25 @@ impl Coordinator {
             )));
         }
 
-        if expected.is_some_and(|value| value != hits) {
-            reject_and_block(&mut inner, job_id, attempt_id, now).await?;
-            return Err(CoordinatorError::Conflict(
-                "result failed the check; this worker is blocked".to_owned(),
-            ));
+        let audit_failed = match audit {
+            AuditOutcome::Skip => None,
+            AuditOutcome::Expected(expected) if expected == bytes => None,
+            AuditOutcome::Expected(_) => {
+                Some("result failed the check; this device is blocked".to_owned())
+            }
+            AuditOutcome::Failed(reason) => Some(format!(
+                "result rejected because spot check failed ({reason}); this device is blocked"
+            )),
+        };
+        if let Some(msg) = audit_failed {
+            reject_and_block(&self.store, &mut inner, job_id, attempt_id, now).await?;
+            return Err(CoordinatorError::Conflict(msg));
         }
 
         // Save exact result bytes BEFORE any state transition.
         if let Err(err) = self
             .store
-            .save_result(job_id, attempt_id, &sha256, &bytes)
+            .save_result(job_id, attempt_id, &sha256, bytes)
             .await
         {
             return match err {
@@ -1140,7 +1754,7 @@ impl Coordinator {
         }
         clear_attempt_worker(&mut inner, job_id, attempt_id);
 
-        run_post_change_checks_for_job(&mut inner, job_id).await?;
+        run_post_change_checks_for_job(&self.store, &mut inner, job_id).await?;
 
         Ok(ResultResponse {
             status: "accepted".to_owned(),
@@ -1152,14 +1766,19 @@ impl Coordinator {
         let mut inner = self.inner.lock().await;
         let job_ids: Vec<JobId> = inner.jobs.keys().copied().collect();
         for job_id in job_ids {
-            run_post_change_checks_for_job(&mut inner, job_id).await?;
+            run_post_change_checks_for_job(&self.store, &mut inner, job_id).await?;
         }
         Ok(())
     }
 }
 
-/// Rejects a false result and takes back the worker's other blocks.
-async fn reject_and_block(
+enum AuditOutcome {
+    Skip,
+    Expected(Vec<u8>),
+    Failed(String),
+}
+
+async fn advance_attempt_to_rejected(
     inner: &mut CoordinatorInner,
     job_id: JobId,
     attempt_id: AttemptId,
@@ -1188,14 +1807,27 @@ async fn reject_and_block(
         }
     }
     inner.deadlines.remove(&(job_id, attempt_id));
+    Ok(())
+}
 
-    // After a restart the name is unknown: the result is still rejected.
-    if let Some(name) = inner.attempt_workers.get(&(job_id, attempt_id)).cloned() {
-        inner.blocked.insert(name.clone());
+/// Rejects a false result, blocks the device, and takes back all open attempts
+/// held by any thread on that device.
+async fn reject_and_block(
+    store: &EventStore,
+    inner: &mut CoordinatorInner,
+    job_id: JobId,
+    attempt_id: AttemptId,
+    now: Instant,
+) -> Result<(), CoordinatorError> {
+    advance_attempt_to_rejected(inner, job_id, attempt_id, now).await?;
+
+    // Block by device name so all `--threads` lanes on that laptop stop together.
+    if let Some(device) = inner.attempt_devices.get(&(job_id, attempt_id)).cloned() {
+        inner.blocked_devices.insert(device.clone());
         let theirs: Vec<(JobId, AttemptId)> = inner
-            .attempt_workers
+            .attempt_devices
             .iter()
-            .filter(|&(&key, owner)| owner == &name && key != (job_id, attempt_id))
+            .filter(|&(&key, owner)| owner == &device && key != (job_id, attempt_id))
             .map(|(&key, _)| key)
             .collect();
         for (job, attempt) in theirs {
@@ -1216,7 +1848,7 @@ async fn reject_and_block(
         }
     }
     clear_attempt_worker(inner, job_id, attempt_id);
-    run_post_change_checks_for_job(inner, job_id).await
+    run_post_change_checks_for_job(store, inner, job_id).await
 }
 
 async fn apply_event_or_reload(
@@ -1241,9 +1873,35 @@ async fn apply_event_or_reload(
 }
 
 async fn run_post_change_checks_for_job(
+    store: &EventStore,
     inner: &mut CoordinatorInner,
     job_id: JobId,
 ) -> Result<(), CoordinatorError> {
+    let fail_reason = {
+        let Some(entry) = inner.jobs.get(&job_id) else {
+            return Ok(());
+        };
+        if entry.handle.state().job() == JobState::Running
+            && matches!(entry.kind, JobKind::Generic(_))
+        {
+            generic_job_failure_reason(entry.handle.state(), inner.task_failures.get(&job_id))
+        } else {
+            None
+        }
+    };
+
+    if let Some(reason) = fail_reason {
+        store.set_job_failure_reason(job_id, &reason).await?;
+        let entry = inner.jobs.get_mut(&job_id).expect("job exists");
+        apply_event_or_reload(&mut entry.handle, Event::JobFail).await?;
+        if let JobKind::Generic(settings) = &mut entry.kind {
+            settings.failure_reason = Some(reason);
+        }
+        inner.deadlines.retain(|&(jid, _), _| jid != job_id);
+        clear_job_workers(inner, job_id);
+        return Ok(());
+    }
+
     let Some(entry) = inner.jobs.get_mut(&job_id) else {
         return Ok(());
     };
@@ -1264,6 +1922,7 @@ async fn run_post_change_checks_for_job(
         if let Some(task_id) = fail_task_id {
             apply_event_or_reload(&mut entry.handle, Event::FailTask { task_id }).await?;
             inner.deadlines.retain(|&(jid, _), _| jid != job_id);
+            clear_job_workers(inner, job_id);
             return Ok(());
         }
 
@@ -1271,6 +1930,7 @@ async fn run_post_change_checks_for_job(
             apply_event_or_reload(&mut entry.handle, Event::JobBeginAssembling).await?;
             apply_event_or_reload(&mut entry.handle, Event::JobSucceed).await?;
             inner.deadlines.retain(|&(jid, _), _| jid != job_id);
+            clear_job_workers(inner, job_id);
             return Ok(());
         }
     }
@@ -1278,12 +1938,80 @@ async fn run_post_change_checks_for_job(
     if entry.handle.state().job() == JobState::Assembling {
         apply_event_or_reload(&mut entry.handle, Event::JobSucceed).await?;
         inner.deadlines.retain(|&(jid, _), _| jid != job_id);
+        clear_job_workers(inner, job_id);
     } else if entry.handle.state().job() == JobState::Cancelling {
         apply_event_or_reload(&mut entry.handle, Event::JobFinishCancel).await?;
         inner.deadlines.retain(|&(jid, _), _| jid != job_id);
+        clear_job_workers(inner, job_id);
     }
 
     Ok(())
+}
+
+fn generic_job_failure_reason(
+    state: &orbit_core::State,
+    failures: Option<&Vec<TaskFailure>>,
+) -> Option<String> {
+    let list = failures?;
+    for (&task_id, task) in state.tasks() {
+        if task.state().is_terminal() {
+            continue;
+        }
+        let task_list: Vec<&TaskFailure> = list.iter().filter(|f| f.task_id == task_id).collect();
+        if task_list.is_empty() {
+            continue;
+        }
+        let distinct_devices: BTreeSet<&str> =
+            task_list.iter().map(|f| f.device.as_str()).collect();
+        let last_reason = &task_list[task_list.len() - 1].reason;
+        if distinct_devices.len() >= DISTINCT_DEVICE_FAILURE_LIMIT {
+            return Some(format!(
+                "task {} failed on {} distinct devices: {}",
+                task_id.0,
+                distinct_devices.len(),
+                last_reason
+            ));
+        }
+        if task_list.len() >= TOTAL_TASK_FAILURE_LIMIT {
+            return Some(format!(
+                "task {} failed {} times: {}",
+                task_id.0,
+                task_list.len(),
+                last_reason
+            ));
+        }
+    }
+    None
+}
+
+fn ensure_attempt_device(
+    inner: &CoordinatorInner,
+    job_id: JobId,
+    attempt_id: AttemptId,
+    device: &str,
+) -> Result<(), CoordinatorError> {
+    if device.trim().is_empty() {
+        return Err(CoordinatorError::Forbidden(
+            "missing device identity".to_owned(),
+        ));
+    }
+    if let Some(holder) = inner.attempt_devices.get(&(job_id, attempt_id))
+        && holder != device
+    {
+        return Err(CoordinatorError::Forbidden(format!(
+            "attempt {} belongs to a different device",
+            attempt_id.0
+        )));
+    }
+    Ok(())
+}
+
+fn truncate_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return "execution failed".to_owned();
+    }
+    trimmed.chars().take(512).collect()
 }
 
 async fn require_token_middleware(
@@ -1326,11 +2054,38 @@ async fn handle_list_workers(
     Json(coordinator.list_workers(Instant::now()).await)
 }
 
+async fn handle_upload_module(
+    AxumState(coordinator): AxumState<Coordinator>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<UploadModuleResponse>), CoordinatorError> {
+    let resp = coordinator.upload_module(&body).await?;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+async fn handle_get_module(
+    AxumState(coordinator): AxumState<Coordinator>,
+    AxumPath(sha256): AxumPath<String>,
+) -> Result<Response, CoordinatorError> {
+    let Some(bytes) = coordinator.get_module(&sha256).await? else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/wasm"),
+    );
+    Ok(response)
+}
+
 async fn handle_create_job(
     AxumState(coordinator): AxumState<Coordinator>,
-    Json(req): Json<CreateJobRequest>,
+    Json(body): Json<CreateJobBody>,
 ) -> Result<(StatusCode, Json<CreateJobResponse>), CoordinatorError> {
-    let job_id = coordinator.create_job(req).await?;
+    let job_id = match body {
+        CreateJobBody::MonteCarlo(req) => coordinator.create_job(req).await?,
+        CreateJobBody::Generic(req) => coordinator.create_generic_job(req).await?,
+    };
     Ok((
         StatusCode::CREATED,
         Json(CreateJobResponse { job_id: job_id.0 }),
@@ -1342,6 +2097,38 @@ async fn handle_get_job(
     AxumPath(id): AxumPath<u64>,
 ) -> Result<Json<JobStatusResponse>, CoordinatorError> {
     Ok(Json(coordinator.get_job(JobId(id)).await?))
+}
+
+async fn handle_get_task_input(
+    AxumState(coordinator): AxumState<Coordinator>,
+    AxumPath((id, task)): AxumPath<(u64, u64)>,
+) -> Result<Response, CoordinatorError> {
+    let Some(bytes) = coordinator.get_task_input(JobId(id), TaskId(task)).await? else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok(response)
+}
+
+async fn handle_get_task_result(
+    AxumState(coordinator): AxumState<Coordinator>,
+    AxumPath((id, task)): AxumPath<(u64, u64)>,
+) -> Result<Response, CoordinatorError> {
+    let Some(bytes) = coordinator.get_task_result(JobId(id), TaskId(task)).await? else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok(response)
 }
 
 async fn handle_cancel_job(
@@ -1356,11 +2143,21 @@ async fn handle_lease_work(
     Json(body): Json<LeaseBody>,
 ) -> Result<Response, CoordinatorError> {
     let req = body.request;
+    let device = body
+        .device
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or(&req.worker);
     if body.paused {
-        coordinator.mark_paused(&req.worker, Instant::now()).await?;
+        coordinator
+            .mark_paused(&req.worker, Some(device), Instant::now())
+            .await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    match coordinator.lease_work(&req.worker, Instant::now()).await? {
+    match coordinator
+        .lease_work_with_limits(&req.worker, device, body.max_memory_bytes, Instant::now())
+        .await?
+    {
         Some(lease) => Ok((StatusCode::OK, Json(lease)).into_response()),
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
@@ -1387,6 +2184,58 @@ async fn handle_submit_result(
             .submit_result(JobId(job), AttemptId(attempt), req.hits, Instant::now())
             .await?,
     ))
+}
+
+async fn handle_submit_output(
+    AxumState(coordinator): AxumState<Coordinator>,
+    AxumPath((job, attempt)): AxumPath<(u64, u64)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ResultResponse>, CoordinatorError> {
+    let device = extract_device_header(&headers)
+        .ok_or_else(|| CoordinatorError::Forbidden(format!("missing {DEVICE_HEADER} header")))?;
+    Ok(Json(
+        coordinator
+            .submit_output(
+                JobId(job),
+                AttemptId(attempt),
+                device,
+                &body,
+                Instant::now(),
+            )
+            .await?,
+    ))
+}
+
+async fn handle_fail_attempt(
+    AxumState(coordinator): AxumState<Coordinator>,
+    AxumPath((job, attempt)): AxumPath<(u64, u64)>,
+    headers: HeaderMap,
+    Json(req): Json<FailRequest>,
+) -> Result<Json<FailResponse>, CoordinatorError> {
+    let device = extract_device_header(&headers)
+        .or(req.device.as_deref())
+        .filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| CoordinatorError::Forbidden("missing device identity".to_owned()))?;
+    Ok(Json(
+        coordinator
+            .fail_attempt(
+                JobId(job),
+                AttemptId(attempt),
+                device,
+                &req.reason,
+                Instant::now(),
+            )
+            .await?,
+    ))
+}
+
+fn extract_device_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(DEVICE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 async fn handle_abandon_attempt(

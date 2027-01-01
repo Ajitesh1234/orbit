@@ -132,6 +132,64 @@ fn compiled(wasm: &[u8]) -> Result<(&'static Engine, Module), Error> {
     Ok((engine, module))
 }
 
+/// Validates that `wasm` compiles, imports only supported `orbit.*` functions
+/// with exact signatures, and exports `memory` and `run: () -> ()`.
+pub fn validate_module(wasm: &[u8]) -> Result<(), Error> {
+    use wasmtime::{ExternType, ValType};
+
+    let (_engine, module) = compiled(wasm)?;
+    for import in module.imports() {
+        if import.module() != "orbit" {
+            return Err(Error::Rejected(format!(
+                "forbidden import module '{}' (only 'orbit' is allowed)",
+                import.module()
+            )));
+        }
+        let ExternType::Func(ft) = import.ty() else {
+            return Err(Error::Rejected(format!(
+                "forbidden non-function import 'orbit.{}'",
+                import.name()
+            )));
+        };
+        let params: Vec<ValType> = ft.params().collect();
+        let results: Vec<ValType> = ft.results().collect();
+        let valid = match import.name() {
+            "input_len" => params.is_empty() && matches!(results.as_slice(), [ValType::I32]),
+            "read_input" => {
+                matches!(params.as_slice(), [ValType::I32, ValType::I32])
+                    && matches!(results.as_slice(), [ValType::I32])
+            }
+            "write_output" => {
+                matches!(params.as_slice(), [ValType::I32, ValType::I32]) && results.is_empty()
+            }
+            other => {
+                return Err(Error::Rejected(format!("unknown import 'orbit.{other}'")));
+            }
+        };
+        if !valid {
+            return Err(Error::Rejected(format!(
+                "wrong signature for import 'orbit.{}'",
+                import.name()
+            )));
+        }
+    }
+
+    let has_memory = matches!(module.get_export("memory"), Some(ExternType::Memory(_)));
+    if !has_memory {
+        return Err(Error::Rejected("module must export 'memory'".to_owned()));
+    }
+    let has_run = match module.get_export("run") {
+        Some(ExternType::Func(ft)) => ft.params().next().is_none() && ft.results().next().is_none(),
+        _ => false,
+    };
+    if !has_run {
+        return Err(Error::Rejected(
+            "module must export function 'run' with signature () -> ()".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Runs the exported `run` function of `wasm` once.
 pub fn run(wasm: &[u8], input: &[u8], limits: Limits) -> Result<Output, Error> {
     let (engine, module) = compiled(wasm)?;
