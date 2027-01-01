@@ -15,6 +15,7 @@ struct Args {
     name: String,
     pause_ms: u64,
     cheat: bool,
+    threads: u8,
     max_cpu: u8,
     pause_when_busy: Option<u8>,
 }
@@ -26,6 +27,7 @@ fn parse_args() -> Result<Args, String> {
     let mut pause_ms = 0u64;
     let mut cheat = false;
     let mut max_cpu = 100;
+    let mut threads = 1;
     let mut pause_when_busy = None;
 
     while let Some(flag) = args.next() {
@@ -51,6 +53,7 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|err| format!("invalid --pause-ms '{raw}': {err}"))?;
             }
             "--cheat" => cheat = true,
+            "--threads" => threads = percent("--threads", args.next())?,
             "--max-cpu" => max_cpu = percent("--max-cpu", args.next())?,
             "--pause-when-busy" => {
                 pause_when_busy = Some(percent("--pause-when-busy", args.next())?);
@@ -66,6 +69,7 @@ fn parse_args() -> Result<Args, String> {
         name,
         pause_ms,
         cheat,
+        threads,
         max_cpu,
         pause_when_busy,
     })
@@ -78,7 +82,7 @@ async fn main() {
         Err(err) => {
             eprintln!("error: {err}");
             eprintln!(
-                "usage: orbit-worker --server http://IP:7000 --name NAME [--pause-ms N] [--cheat] [--max-cpu 1-100] [--pause-when-busy 1-100]"
+                "usage: orbit-worker --server http://IP:7000 --name NAME [--pause-ms N] [--cheat] [--threads 1-100] [--max-cpu 1-100] [--pause-when-busy 1-100]"
             );
             std::process::exit(2);
         }
@@ -92,12 +96,6 @@ async fn main() {
         }
     };
 
-    let mut config = WorkerConfig::new(args.server, args.name, token);
-    config.pause = Duration::from_millis(args.pause_ms);
-    config.cheat = args.cheat;
-    config.max_cpu = args.max_cpu;
-    config.pause_when_busy = args.pause_when_busy;
-
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -105,8 +103,29 @@ async fn main() {
         }
     });
 
-    if let Err(err) = run_worker(config, shutdown_rx).await {
-        eprintln!("error: {err}");
-        std::process::exit(1);
+    // Each thread is its own lane, shown as NAME-1, NAME-2, ... on the page.
+    let mut lanes = tokio::task::JoinSet::new();
+    for lane in 1..=args.threads {
+        let name = match args.threads {
+            1 => args.name.clone(),
+            _ => format!("{}-{lane}", args.name),
+        };
+        let mut config = WorkerConfig::new(args.server.clone(), name, token.clone());
+        config.pause = Duration::from_millis(args.pause_ms);
+        config.cheat = args.cheat;
+        config.max_cpu = args.max_cpu;
+        config.pause_when_busy = args.pause_when_busy;
+        let shutdown = shutdown_rx.clone();
+        lanes.spawn(async move {
+            run_worker(config, shutdown)
+                .await
+                .map_err(|e| e.to_string())
+        });
+    }
+    while let Some(done) = lanes.join_next().await {
+        if let Err(err) = done.map_err(|e| e.to_string()).and_then(|r| r) {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
     }
 }

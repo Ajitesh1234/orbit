@@ -126,3 +126,7 @@
 ## 2026-12-31: owner limits
 - Added `--max-cpu`, `--pause-when-busy` and a Paused status.
 - Limits: the cap works by resting between blocks, so it is an average, not a hard limit. A block already started is finished. Battery is not checked. Not yet tried on Windows by the author.
+
+## 2027-01-01: speed
+- Sandbox compiles each program once instead of once per block; 300 blocks on a one-core Linux machine went from 10.2 s to 1.07 s, same hits.
+- Added `--threads`. Limit: each thread counts as its own worker name, so a cheating laptop is blocked one thread at a time. Thread speed-up not yet measured.

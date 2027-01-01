@@ -1,6 +1,9 @@
 //! Runs an untrusted WebAssembly task. It gets no files, network or clock:
 //! only `orbit.read_input` and `orbit.write_output`, with fuel and memory caps.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
 use wasmtime::{Caller, Config, Engine, Extern, Linker, Module, Store, Trap};
 use wasmtime::{StoreLimits, StoreLimitsBuilder, bail};
 
@@ -81,15 +84,50 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<Host>> {
     Ok(linker)
 }
 
-/// Runs the exported `run` function of `wasm` once.
-pub fn run(wasm: &[u8], input: &[u8], limits: Limits) -> Result<Output, Error> {
+/// Programs kept ready, oldest first.
+const CACHED_PROGRAMS: usize = 8;
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+static PROGRAMS: Mutex<Vec<(Vec<u8>, Module)>> = Mutex::new(Vec::new());
+static COMPILED: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a program has been compiled by this process.
+pub fn compiled_count() -> u64 {
+    COMPILED.load(Ordering::Relaxed)
+}
+
+fn engine() -> Result<&'static Engine, Error> {
+    if let Some(engine) = ENGINE.get() {
+        return Ok(engine);
+    }
     let mut config = Config::new();
     config.consume_fuel(true);
     config.cranelift_nan_canonicalization(true);
     config.wasm_relaxed_simd(false);
     // Threads are not compiled into this build of Wasmtime.
     let engine = Engine::new(&config).map_err(rejected)?;
-    let module = Module::from_binary(&engine, wasm).map_err(rejected)?;
+    Ok(ENGINE.get_or_init(|| engine))
+}
+
+/// Compiles each program once. Only the compiled code is shared: every run
+/// still gets its own fresh memory and fuel.
+fn compiled(wasm: &[u8]) -> Result<(&'static Engine, Module), Error> {
+    let engine = engine()?;
+    let mut programs = PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, module)) = programs.iter().find(|(bytes, _)| bytes == wasm) {
+        return Ok((engine, module.clone()));
+    }
+    let module = Module::from_binary(engine, wasm).map_err(rejected)?;
+    COMPILED.fetch_add(1, Ordering::Relaxed);
+    if programs.len() == CACHED_PROGRAMS {
+        programs.remove(0);
+    }
+    programs.push((wasm.to_vec(), module.clone()));
+    Ok((engine, module))
+}
+
+/// Runs the exported `run` function of `wasm` once.
+pub fn run(wasm: &[u8], input: &[u8], limits: Limits) -> Result<Output, Error> {
+    let (engine, module) = compiled(wasm)?;
 
     let store_limits = StoreLimitsBuilder::new()
         .memory_size(limits.memory_bytes)
@@ -105,7 +143,7 @@ pub fn run(wasm: &[u8], input: &[u8], limits: Limits) -> Result<Output, Error> {
         output_cap: limits.output_bytes,
         limits: store_limits,
     };
-    let mut store = Store::new(&engine, host);
+    let mut store = Store::new(engine, host);
     store.limiter(|h| &mut h.limits);
     store.set_fuel(limits.fuel).map_err(rejected)?;
 
@@ -113,7 +151,7 @@ pub fn run(wasm: &[u8], input: &[u8], limits: Limits) -> Result<Output, Error> {
         Some(Trap::OutOfFuel) => Error::OutOfFuel,
         _ => Error::Trapped(format!("{e:#}")),
     };
-    let instance = linker(&engine)
+    let instance = linker(engine)
         .map_err(rejected)?
         .instantiate(&mut store, &module)
         // Loading can run guest code, so a trap here is not a bad module.

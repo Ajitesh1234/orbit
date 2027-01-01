@@ -109,3 +109,7 @@ The coordinator recomputes 10% of results itself (`--audit-percent 0..100`). A w
 ## Owner limits
 - `--max-cpu 30`: the worker rests between blocks to average about 30% of one CPU core.
 - `--pause-when-busy 50`: takes no work while other programs use over 50% of the laptop.
+
+## Speed
+- `--threads N` runs N blocks at once (default 1). `--max-cpu` then applies to each thread.
+- `speed-test.ps1` compares thread counts.
