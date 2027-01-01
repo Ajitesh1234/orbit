@@ -74,3 +74,22 @@ fn hostile_modules_are_stopped() {
     let silent = r#"(module (func (export "run")))"#;
     assert!(matches!(run_wat(silent), Err(Error::NoOutput)));
 }
+
+#[test]
+fn input_len_returns_exact_length() {
+    let module = wat::parse_str(
+        r#"(module
+            (import "orbit" "input_len" (func $len (result i32)))
+            (import "orbit" "write_output" (func $write (param i32 i32)))
+            (memory (export "memory") 1)
+            (func (export "run")
+                (i32.store (i32.const 0) (call $len))
+                (call $write (i32.const 0) (i32.const 4))))"#,
+    )
+    .unwrap();
+
+    for payload in [&b""[..], &b"hello"[..], &[0u8; 257][..]] {
+        let out = run(&module, payload, LIMITS).unwrap();
+        assert_eq!(out.bytes, (payload.len() as u32).to_le_bytes());
+    }
+}

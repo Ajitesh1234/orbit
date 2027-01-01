@@ -1,5 +1,5 @@
 //! Runs an untrusted WebAssembly task. It gets no files, network or clock:
-//! only `orbit.read_input` and `orbit.write_output`, with fuel and memory caps.
+//! only `orbit.input_len`, `orbit.read_input` and `orbit.write_output`, with fuel and memory caps.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -51,6 +51,13 @@ fn rejected(e: wasmtime::Error) -> Error {
 
 fn linker(engine: &Engine) -> wasmtime::Result<Linker<Host>> {
     let mut linker = Linker::new(engine);
+    linker.func_wrap(
+        "orbit",
+        "input_len",
+        |caller: Caller<'_, Host>| -> wasmtime::Result<u32> {
+            Ok(u32::try_from(caller.data().input.len())?)
+        },
+    )?;
     linker.func_wrap(
         "orbit",
         "read_input",

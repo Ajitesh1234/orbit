@@ -1,5 +1,16 @@
 [workspace]
-members = ["core", "storage", "templates", "sandbox", "coordinator", "worker"]
+members = [
+    "core",
+    "storage",
+    "templates",
+    "sandbox",
+    "coordinator",
+    "worker",
+    "sdk",
+    "examples/grayscale",
+    "examples/primes",
+    "examples/wordcount",
+]
 resolver = "3"
 
 [workspace.package]

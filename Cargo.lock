@@ -1154,6 +1154,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-example-grayscale"
+version = "0.1.0"
+dependencies = [
+ "orbit-sdk",
+]
+
+[[package]]
+name = "orbit-example-primes"
+version = "0.1.0"
+dependencies = [
+ "orbit-sdk",
+]
+
+[[package]]
+name = "orbit-example-wordcount"
+version = "0.1.0"
+dependencies = [
+ "orbit-sdk",
+]
+
+[[package]]
 name = "orbit-montecarlo"
 version = "0.1.0"
 
@@ -1164,6 +1185,16 @@ dependencies = [
  "orbit-montecarlo",
  "wasmtime",
  "wat",
+]
+
+[[package]]
+name = "orbit-sdk"
+version = "0.1.0"
+dependencies = [
+ "orbit-example-grayscale",
+ "orbit-example-primes",
+ "orbit-example-wordcount",
+ "orbit-sandbox",
 ]
 
 [[package]]

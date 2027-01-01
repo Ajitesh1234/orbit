@@ -130,3 +130,18 @@
 ## 2027-01-01: speed
 - Sandbox compiles each program once instead of once per block; 300 blocks on a one-core Linux machine went from 10.2 s to 1.07 s, same hits.
 - Added `--threads`. Limit: each thread counts as its own worker name, so a cheating laptop is blocked one thread at a time. Thread speed-up not yet measured.
+
+## 2027-01-01 — Task 10 Part A: `orbit-sdk`, `orbit.input_len`, and example tasks
+- **Change:** Added host import `orbit.input_len() -> u32` to `orbit-sandbox` (`sandbox/src/lib.rs`) with no other new powers. Added workspace crates `sdk` (`orbit-sdk`, zero external crates, `orbit_sdk::task!(f)` macro), `examples/grayscale` (PPM `P6` maxval 255 → PGM `P5` grayscale using integer math), `examples/primes` (count primes in inclusive `[start, end]`, `end < start` → `0`, overflow-safe `u64` math), and `examples/wordcount` (UTF-8 whitespace word count). Updated `Cargo.lock` for local crates only (no new external crates). Added `input_len_returns_exact_length` in `sandbox/tests/sandbox.rs`, `sdk/tests/examples.rs` (native vs sandbox byte-for-byte equality and bad-input rejection for broken PPM headers, overflowing sizes, wrong-length primes input, and non-UTF-8 text), and documented the example `.wasm` build command in `README.md`.
+- **Test result:** Built all three `.wasm` examples (`wasm32-unknown-unknown --release`), then ran `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test -- --nocapture` — all passed across all 10 workspace crates with zero warnings.
+  - `orbit-sandbox`: 4 passed (`sandbox.rs`, including `input_len_returns_exact_length`) + 1 passed (`cache.rs`).
+  - `orbit-sdk`: 3 passed (`examples.rs`: `grayscale_matches_native_and_rejects_bad_input`, `primes_matches_native_and_handles_edge_cases`, `wordcount_matches_native_and_rejects_non_utf8`).
+  - `orbit-coordinator`: 16 passed (`coordinator.rs`) + 2 passed (`audit.rs`).
+  - `orbit-core`: 14 unit tests + 10,000-case `proptest` passed (`commits=3902, late_uploads=10242, late_commits=1502, cancels=4645, task_failures=367, job_succeeded=1612, active_to_pending=19726, invalid_rejected=286589`).
+  - `orbit-montecarlo`: 1 passed.
+  - `orbit-storage`: 2 unit tests + 5 integration tests + 50-run crash test passed (`runs=50, attempts=50, total_reported=363, total_saved=395, extra_unreported=32`).
+  - `orbit-worker`: 3 unit tests + 1 (`limits.rs`) + 2 (`worker.rs`) passed.
+- **Decisions & limits:**
+  - Switched `pixels.chunks_exact(3)` to `pixels.as_chunks::<3>()` in `examples/grayscale/src/lib.rs` to satisfy Rust 1.101 `clippy::chunks_exact_to_as_chunks`, and rebuilt `orbit_example_grayscale.wasm` before running tests.
+  - Each example exposes `run_checked(&[u8]) -> Result<Vec<u8>, &'static str>` and `task(&[u8]) -> Vec<u8>` (panics on invalid input, trapping cleanly in Wasm).
+  - **Unfinished:** Task 10 Part B (`POST /modules`, generic `POST /jobs`, worker arbitrary-task support, `GET /jobs/{id}/results/{task}`, exact-byte spot checks, HTTP body limits) and Part C (`orbit-cli` and image-tile demo script).

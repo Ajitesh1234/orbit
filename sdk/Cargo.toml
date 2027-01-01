@@ -1,0 +1,12 @@
+[package]
+name = "orbit-sdk"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+orbit-example-grayscale = { path = "../examples/grayscale" }
+orbit-example-primes = { path = "../examples/primes" }
+orbit-example-wordcount = { path = "../examples/wordcount" }
+orbit-sandbox = { path = "../sandbox" }

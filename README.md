@@ -13,6 +13,12 @@ cargo build --release -p orbit-montecarlo --target wasm32-unknown-unknown
 cargo build --release -p orbit-coordinator -p orbit-worker
 ```
 
+Build the example task `.wasm` modules before running `cargo test`:
+
+```sh
+cargo build --release --target wasm32-unknown-unknown -p orbit-example-grayscale -p orbit-example-primes -p orbit-example-wordcount
+```
+
 ## Run One Coordinator and Three Workers on a LAN
 
 Pick one shared secret token and replace `192.168.1.10` with the coordinator laptop's LAN IP address.
