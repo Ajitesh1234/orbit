@@ -10,6 +10,7 @@ members = [
     "examples/grayscale",
     "examples/primes",
     "examples/wordcount",
+    "sim",
 ]
 resolver = "3"
 

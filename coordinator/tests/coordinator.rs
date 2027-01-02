@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use orbit_coordinator::{
     Coordinator, CoordinatorConfig, CreateJobRequest, CreateJobResponse, HeartbeatResponse,
-    JobStatusResponse, LeaseRequest, LeaseResponse, ResultRequest, ResultResponse,
+    JobStatusResponse, LeaseRequest, LeaseResponse, MetricsSnapshot, ResultRequest, ResultResponse,
     WorkerStatusResponse,
 };
 use orbit_core::{AttemptId, AttemptState, Event, JobId, JobState, TaskId};
@@ -1564,6 +1564,56 @@ async fn workers_endpoint_tracks_seen_job_and_block() {
     assert_eq!(after[0].name, "laptop-1");
     assert_eq!(after[0].current_job, None);
     assert_eq!(after[0].current_block, None);
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn metrics_route_requires_token_and_records_timing() {
+    let srv = TestServer::start().await;
+
+    let (status, _) = srv.request("GET", "/metrics", None, None).await;
+    assert_eq!(status, 401);
+    let (status, _) = srv.request("GET", "/metrics", Some("wrong"), None).await;
+    assert_eq!(status, 401);
+
+    let (status, body) = srv.get("/metrics").await;
+    assert_eq!(status, 200);
+    let before: MetricsSnapshot = serde_json::from_slice(&body).unwrap();
+
+    let (status, _) = srv
+        .post_json("/jobs", &CreateJobRequest { seed: 7, blocks: 1 })
+        .await;
+    assert_eq!(status, 201);
+
+    let (status, body) = srv
+        .post_json(
+            "/work/lease",
+            &LeaseRequest {
+                worker: "metrics-w1".to_owned(),
+            },
+        )
+        .await;
+    assert_eq!(status, 200);
+    let lease: LeaseResponse = serde_json::from_slice(&body).unwrap();
+
+    let (status, _) = srv
+        .post_json(
+            &format!("/work/{}/{}/result", lease.job_id, lease.attempt_id),
+            &ResultRequest {
+                hits: run_block(7, 0),
+            },
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    let (status, body) = srv.get("/metrics").await;
+    assert_eq!(status, 200);
+    let after: MetricsSnapshot = serde_json::from_slice(&body).unwrap();
+    assert!(after.lock_wait_count > before.lock_wait_count);
+    assert!(after.lock_held_count > before.lock_held_count);
+    assert!(after.disk_in_lock_count > before.disk_in_lock_count);
+    assert!(after.disk_total_count >= after.disk_in_lock_count);
 
     srv.stop().await;
 }

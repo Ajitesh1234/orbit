@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, RandomState};
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
@@ -25,7 +27,7 @@ use orbit_storage::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 /// Fixed sample count per Monte Carlo block.
 pub const SAMPLES_PER_BLOCK: u64 = 1_000_000;
@@ -94,6 +96,122 @@ pub struct Coordinator {
     audit_percent: u8,
     /// Random per run, so workers cannot predict which blocks are checked.
     audit_picker: RandomState,
+    metrics: Arc<CoordinatorMetrics>,
+}
+
+/// Cumulative timing counters exposed by `GET /metrics` (lock-free).
+#[derive(Default)]
+struct CoordinatorMetrics {
+    lock_wait_ns: AtomicU64,
+    lock_wait_count: AtomicU64,
+    lock_held_ns: AtomicU64,
+    lock_held_count: AtomicU64,
+    disk_in_lock_ns: AtomicU64,
+    disk_in_lock_count: AtomicU64,
+    disk_total_ns: AtomicU64,
+    disk_total_count: AtomicU64,
+    audit_ns: AtomicU64,
+    audit_count: AtomicU64,
+}
+
+impl CoordinatorMetrics {
+    fn record_lock_wait(&self, elapsed: Duration) {
+        self.lock_wait_ns
+            .fetch_add(duration_ns_u64(elapsed), Ordering::Relaxed);
+        self.lock_wait_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_lock_held(&self, elapsed: Duration) {
+        self.lock_held_ns
+            .fetch_add(duration_ns_u64(elapsed), Ordering::Relaxed);
+        self.lock_held_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_disk(&self, elapsed: Duration, in_lock: bool) {
+        let ns = duration_ns_u64(elapsed);
+        self.disk_total_ns.fetch_add(ns, Ordering::Relaxed);
+        self.disk_total_count.fetch_add(1, Ordering::Relaxed);
+        if in_lock {
+            self.disk_in_lock_ns.fetch_add(ns, Ordering::Relaxed);
+            self.disk_in_lock_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_audit(&self, elapsed: Duration) {
+        self.audit_ns
+            .fetch_add(duration_ns_u64(elapsed), Ordering::Relaxed);
+        self.audit_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> MetricsSnapshot {
+        MetricsSnapshot {
+            lock_wait_ns: self.lock_wait_ns.load(Ordering::Relaxed),
+            lock_wait_count: self.lock_wait_count.load(Ordering::Relaxed),
+            lock_held_ns: self.lock_held_ns.load(Ordering::Relaxed),
+            lock_held_count: self.lock_held_count.load(Ordering::Relaxed),
+            disk_in_lock_ns: self.disk_in_lock_ns.load(Ordering::Relaxed),
+            disk_in_lock_count: self.disk_in_lock_count.load(Ordering::Relaxed),
+            disk_total_ns: self.disk_total_ns.load(Ordering::Relaxed),
+            disk_total_count: self.disk_total_count.load(Ordering::Relaxed),
+            audit_ns: self.audit_ns.load(Ordering::Relaxed),
+            audit_count: self.audit_count.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn duration_ns_u64(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+}
+
+async fn timed_disk<T, F>(metrics: &CoordinatorMetrics, in_lock: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let start = Instant::now();
+    let out = fut.await;
+    metrics.record_disk(start.elapsed(), in_lock);
+    out
+}
+
+struct TimedLockGuard<'a> {
+    guard: MutexGuard<'a, CoordinatorInner>,
+    metrics: &'a CoordinatorMetrics,
+    acquired_at: Instant,
+}
+
+impl Deref for TimedLockGuard<'_> {
+    type Target = CoordinatorInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for TimedLockGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for TimedLockGuard<'_> {
+    fn drop(&mut self) {
+        self.metrics.record_lock_held(self.acquired_at.elapsed());
+    }
+}
+
+/// Snapshot of cumulative coordinator timing counters returned by `GET /metrics`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MetricsSnapshot {
+    pub lock_wait_ns: u64,
+    pub lock_wait_count: u64,
+    pub lock_held_ns: u64,
+    pub lock_held_count: u64,
+    pub disk_in_lock_ns: u64,
+    pub disk_in_lock_count: u64,
+    pub disk_total_ns: u64,
+    pub disk_total_count: u64,
+    pub audit_ns: u64,
+    pub audit_count: u64,
 }
 
 enum JobKind {
@@ -387,6 +505,8 @@ impl Coordinator {
         let mut task_failures = BTreeMap::new();
         let mut next_job_id = 1u64;
 
+        let metrics = Arc::new(CoordinatorMetrics::default());
+
         for job_id in job_ids {
             let mut handle = store.open_job(job_id).await?;
             let kind = match store.load_generic_job_settings(job_id).await? {
@@ -405,11 +525,11 @@ impl Coordinator {
 
             match handle.state().job() {
                 JobState::Draft | JobState::Ready => {
-                    apply_event_or_reload(&mut handle, Event::JobCancel).await?;
-                    apply_event_or_reload(&mut handle, Event::JobFinishCancel).await?;
+                    apply_event_or_reload(&mut handle, Event::JobCancel, &metrics).await?;
+                    apply_event_or_reload(&mut handle, Event::JobFinishCancel, &metrics).await?;
                 }
                 JobState::Cancelling => {
-                    apply_event_or_reload(&mut handle, Event::JobFinishCancel).await?;
+                    apply_event_or_reload(&mut handle, Event::JobFinishCancel, &metrics).await?;
                 }
                 JobState::Running | JobState::Suspended => {
                     let to_abandon: Vec<AttemptId> = handle
@@ -426,8 +546,12 @@ impl Coordinator {
                         .collect();
 
                     for attempt_id in to_abandon {
-                        apply_event_or_reload(&mut handle, Event::AbandonAttempt { attempt_id })
-                            .await?;
+                        apply_event_or_reload(
+                            &mut handle,
+                            Event::AbandonAttempt { attempt_id },
+                            &metrics,
+                        )
+                        .await?;
                     }
 
                     let fresh_deadline = now + config.lease_duration;
@@ -481,10 +605,29 @@ impl Coordinator {
             config,
             audit_percent: 0,
             audit_picker: RandomState::new(),
+            metrics,
         };
 
         coordinator.run_post_change_checks_all().await?;
         Ok(coordinator)
+    }
+
+    async fn lock_inner(&self) -> TimedLockGuard<'_> {
+        let start = Instant::now();
+        let guard = self.inner.lock().await;
+        let acquired_at = Instant::now();
+        self.metrics
+            .record_lock_wait(acquired_at.saturating_duration_since(start));
+        TimedLockGuard {
+            guard,
+            metrics: &self.metrics,
+            acquired_at,
+        }
+    }
+
+    /// Returns a lock-free snapshot of cumulative coordinator timing counters.
+    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     /// Percentage of results the coordinator recomputes itself (0 = off).
@@ -517,7 +660,7 @@ impl Coordinator {
         }
 
         let work = {
-            let inner = self.inner.lock().await;
+            let inner = self.lock_inner().await;
             let Some(entry) = inner.jobs.get(&job_id) else {
                 return Ok(AuditOutcome::Skip);
             };
@@ -566,12 +709,21 @@ impl Coordinator {
                 task_id,
                 limits,
             } => {
-                let Some(wasm) = self.store.load_module(&module_sha256).await? else {
+                let Some(wasm) =
+                    timed_disk(&self.metrics, false, self.store.load_module(&module_sha256))
+                        .await?
+                else {
                     return Ok(AuditOutcome::Failed(format!(
                         "missing module {module_sha256}"
                     )));
                 };
-                let Some(input) = self.store.load_task_input(job_id, task_id).await? else {
+                let Some(input) = timed_disk(
+                    &self.metrics,
+                    false,
+                    self.store.load_task_input(job_id, task_id),
+                )
+                .await?
+                else {
                     return Ok(AuditOutcome::Failed(format!(
                         "missing input for task {}",
                         task_id.0
@@ -582,9 +734,12 @@ impl Coordinator {
         };
 
         // Recompute outside the lock so heartbeats are not held up.
+        let audit_start = Instant::now();
         let result = tokio::task::spawn_blocking(move || orbit_sandbox::run(&wasm, &input, limits))
             .await
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+            .map_err(|err| std::io::Error::other(err.to_string()));
+        self.metrics.record_audit(audit_start.elapsed());
+        let result = result?;
 
         match result {
             Ok(output) => Ok(AuditOutcome::Expected(output.bytes)),
@@ -624,6 +779,7 @@ impl Coordinator {
             .route("/jobs/{id}/inputs/{task}", get(handle_get_task_input))
             .route("/jobs/{id}/results/{task}", get(handle_get_task_result))
             .route("/workers", get(handle_list_workers))
+            .route("/metrics", get(handle_get_metrics))
             .route(
                 "/work/lease",
                 post(handle_lease_work).layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT)),
@@ -662,12 +818,12 @@ impl Coordinator {
 
     /// Reloads a single job from SQLite into the coordinator's cache.
     pub async fn reload_job(&self, job_id: JobId) -> Result<(), CoordinatorError> {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         let entry = inner
             .jobs
             .get_mut(&job_id)
             .ok_or_else(|| CoordinatorError::NotFound(format!("job {}", job_id.0)))?;
-        entry.handle.reload().await?;
+        timed_disk(&self.metrics, true, entry.handle.reload()).await?;
         entry.next_attempt_id = entry
             .handle
             .state()
@@ -690,7 +846,7 @@ impl Coordinator {
     /// A deadline is removed only after its state change is saved; one job's error
     /// never prevents other jobs from being processed.
     pub async fn tick(&self, now: Instant) -> Result<(), CoordinatorError> {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         let expired_keys: Vec<(JobId, AttemptId)> = inner
             .deadlines
             .iter()
@@ -723,17 +879,19 @@ impl Coordinator {
             };
 
             match event {
-                Some(event) => match apply_event_or_reload(&mut entry.handle, event).await {
-                    Ok(()) => {
-                        inner.deadlines.remove(&(job_id, attempt_id));
-                        clear_attempt_worker(&mut inner, job_id, attempt_id);
-                    }
-                    Err(err) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
+                Some(event) => {
+                    match apply_event_or_reload(&mut entry.handle, event, &self.metrics).await {
+                        Ok(()) => {
+                            inner.deadlines.remove(&(job_id, attempt_id));
+                            clear_attempt_worker(&mut inner, job_id, attempt_id);
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
                         }
                     }
-                },
+                }
                 None => {
                     inner.deadlines.remove(&(job_id, attempt_id));
                     clear_attempt_worker(&mut inner, job_id, attempt_id);
@@ -752,7 +910,8 @@ impl Coordinator {
             .collect();
 
         for job_id in unfinished_jobs {
-            if let Err(err) = run_post_change_checks_for_job(&self.store, &mut inner, job_id).await
+            if let Err(err) =
+                run_post_change_checks_for_job(&self.store, &mut inner, job_id, &self.metrics).await
                 && first_err.is_none()
             {
                 first_err = Some(err);
@@ -783,13 +942,13 @@ impl Coordinator {
             .map_err(|err| CoordinatorError::BadRequest(format!("invalid module: {err:?}")))?;
 
         let sha256 = sha256_hex(bytes);
-        self.store.save_module(&sha256, bytes).await?;
+        timed_disk(&self.metrics, false, self.store.save_module(&sha256, bytes)).await?;
         Ok(UploadModuleResponse { sha256 })
     }
 
     /// Loads a stored WebAssembly module by SHA-256.
     pub async fn get_module(&self, sha256: &str) -> Result<Option<Vec<u8>>, CoordinatorError> {
-        Ok(self.store.load_module(sha256).await?)
+        Ok(timed_disk(&self.metrics, false, self.store.load_module(sha256)).await?)
     }
 
     /// Loads stored input bytes for a task of a generic job.
@@ -798,11 +957,13 @@ impl Coordinator {
         job_id: JobId,
         task_id: TaskId,
     ) -> Result<Option<Vec<u8>>, CoordinatorError> {
-        Ok(self
-            .store
-            .load_task_input(job_id, task_id)
-            .await?
-            .map(|input| input.bytes))
+        Ok(timed_disk(
+            &self.metrics,
+            false,
+            self.store.load_task_input(job_id, task_id),
+        )
+        .await?
+        .map(|input| input.bytes))
     }
 
     /// Loads committed result bytes for a task, verifying the digest matches.
@@ -812,7 +973,7 @@ impl Coordinator {
         task_id: TaskId,
     ) -> Result<Option<Vec<u8>>, CoordinatorError> {
         let committed = {
-            let inner = self.inner.lock().await;
+            let inner = self.lock_inner().await;
             let Some(entry) = inner.jobs.get(&job_id) else {
                 return Ok(None);
             };
@@ -825,10 +986,12 @@ impl Coordinator {
             *committed
         };
 
-        let Some(stored) = self
-            .store
-            .load_result(job_id, committed.attempt_id())
-            .await?
+        let Some(stored) = timed_disk(
+            &self.metrics,
+            false,
+            self.store.load_result(job_id, committed.attempt_id()),
+        )
+        .await?
         else {
             return Err(CoordinatorError::NotFound(format!(
                 "missing saved result for job {} task {}",
@@ -852,7 +1015,7 @@ impl Coordinator {
             )));
         }
 
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         let job_id = JobId(inner.next_job_id);
         inner.next_job_id = inner.next_job_id.saturating_add(1);
         let settings = JobSettings {
@@ -861,10 +1024,12 @@ impl Coordinator {
             wasm_sha256: self.wasm_sha256.to_string(),
         };
 
-        let mut handle = self
-            .store
-            .create_job_with_settings(job_id, &settings)
-            .await?;
+        let mut handle = timed_disk(
+            &self.metrics,
+            true,
+            self.store.create_job_with_settings(job_id, &settings),
+        )
+        .await?;
 
         for task_num in 1..=req.blocks {
             apply_event_or_reload(
@@ -873,11 +1038,12 @@ impl Coordinator {
                     task_id: TaskId(task_num),
                     deps: vec![],
                 },
+                &self.metrics,
             )
             .await?;
         }
-        apply_event_or_reload(&mut handle, Event::JobReady).await?;
-        apply_event_or_reload(&mut handle, Event::JobStart).await?;
+        apply_event_or_reload(&mut handle, Event::JobReady, &self.metrics).await?;
+        apply_event_or_reload(&mut handle, Event::JobStart, &self.metrics).await?;
 
         debug_assert_eq!(handle.state().job(), JobState::Running);
         inner.jobs.insert(
@@ -918,7 +1084,10 @@ impl Coordinator {
             )));
         }
 
-        if self.store.load_module(&req.module).await?.is_none() {
+        if timed_disk(&self.metrics, false, self.store.load_module(&req.module))
+            .await?
+            .is_none()
+        {
             return Err(CoordinatorError::NotFound(format!(
                 "module {} not found",
                 req.module
@@ -950,7 +1119,7 @@ impl Coordinator {
             decoded_inputs.push((sha256, bytes));
         }
 
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         let job_id = JobId(inner.next_job_id);
         inner.next_job_id = inner.next_job_id.saturating_add(1);
 
@@ -963,10 +1132,13 @@ impl Coordinator {
             failure_reason: None,
         };
 
-        let mut handle = self
-            .store
-            .create_generic_job(job_id, &settings, &decoded_inputs)
-            .await?;
+        let mut handle = timed_disk(
+            &self.metrics,
+            true,
+            self.store
+                .create_generic_job(job_id, &settings, &decoded_inputs),
+        )
+        .await?;
 
         for task_num in 1..=settings.task_count {
             apply_event_or_reload(
@@ -975,11 +1147,12 @@ impl Coordinator {
                     task_id: TaskId(task_num),
                     deps: vec![],
                 },
+                &self.metrics,
             )
             .await?;
         }
-        apply_event_or_reload(&mut handle, Event::JobReady).await?;
-        apply_event_or_reload(&mut handle, Event::JobStart).await?;
+        apply_event_or_reload(&mut handle, Event::JobReady, &self.metrics).await?;
+        apply_event_or_reload(&mut handle, Event::JobStart, &self.metrics).await?;
 
         debug_assert_eq!(handle.state().job(), JobState::Running);
         inner.jobs.insert(
@@ -995,7 +1168,7 @@ impl Coordinator {
 
     /// Returns job status, progress, and (when `SUCCEEDED`) summed `hits`, `samples`, `pi`.
     pub async fn get_job(&self, job_id: JobId) -> Result<JobStatusResponse, CoordinatorError> {
-        let inner = self.inner.lock().await;
+        let inner = self.lock_inner().await;
         let entry = inner
             .jobs
             .get(&job_id)
@@ -1005,7 +1178,7 @@ impl Coordinator {
 
     /// Returns known workers seen since start-up (kept in memory only).
     pub async fn list_workers(&self, now: Instant) -> Vec<WorkerStatusResponse> {
-        let inner = self.inner.lock().await;
+        let inner = self.lock_inner().await;
         inner
             .workers
             .iter()
@@ -1023,7 +1196,7 @@ impl Coordinator {
 
     /// Returns the latest 20 jobs, newest first, with the same fields as `get_job`.
     pub async fn list_jobs(&self) -> Result<Vec<JobStatusResponse>, CoordinatorError> {
-        let inner = self.inner.lock().await;
+        let inner = self.lock_inner().await;
         let mut out = Vec::with_capacity(inner.jobs.len().min(MAX_LIST_JOBS));
         for (&job_id, entry) in inner.jobs.iter().rev().take(MAX_LIST_JOBS) {
             out.push(self.build_job_status(job_id, entry).await?);
@@ -1054,17 +1227,19 @@ impl Coordinator {
                                 "succeeded job has uncommitted task".to_owned(),
                             )
                         })?;
-                        let stored = self
-                            .store
-                            .load_result(job_id, committed.attempt_id())
-                            .await?
-                            .ok_or_else(|| {
-                                CoordinatorError::NotFound(format!(
-                                    "missing saved result for job {} attempt {}",
-                                    job_id.0,
-                                    committed.attempt_id().0
-                                ))
-                            })?;
+                        let stored = timed_disk(
+                            &self.metrics,
+                            true,
+                            self.store.load_result(job_id, committed.attempt_id()),
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            CoordinatorError::NotFound(format!(
+                                "missing saved result for job {} attempt {}",
+                                job_id.0,
+                                committed.attempt_id().0
+                            ))
+                        })?;
                         let actual_digest = sha256_bytes(&stored.bytes);
                         if actual_digest != committed.digest().0 {
                             return Err(CoordinatorError::Conflict(format!(
@@ -1119,7 +1294,7 @@ impl Coordinator {
     /// Cancels a job and clears deadlines for its attempts.
     pub async fn cancel_job(&self, job_id: JobId) -> Result<JobStatusResponse, CoordinatorError> {
         {
-            let mut inner = self.inner.lock().await;
+            let mut inner = self.lock_inner().await;
             let entry = inner
                 .jobs
                 .get_mut(&job_id)
@@ -1134,11 +1309,14 @@ impl Coordinator {
                     )));
                 }
                 JobState::Cancelling => {
-                    apply_event_or_reload(&mut entry.handle, Event::JobFinishCancel).await?;
+                    apply_event_or_reload(&mut entry.handle, Event::JobFinishCancel, &self.metrics)
+                        .await?;
                 }
                 _ => {
-                    apply_event_or_reload(&mut entry.handle, Event::JobCancel).await?;
-                    apply_event_or_reload(&mut entry.handle, Event::JobFinishCancel).await?;
+                    apply_event_or_reload(&mut entry.handle, Event::JobCancel, &self.metrics)
+                        .await?;
+                    apply_event_or_reload(&mut entry.handle, Event::JobFinishCancel, &self.metrics)
+                        .await?;
                 }
             }
 
@@ -1161,7 +1339,7 @@ impl Coordinator {
             ));
         }
         let device = device.filter(|d| !d.trim().is_empty()).unwrap_or(worker);
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         inner.workers.insert(
             worker.to_owned(),
             WorkerEntry {
@@ -1206,7 +1384,7 @@ impl Coordinator {
             device
         };
 
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         if inner.blocked_devices.contains(device) {
             if let Some(w) = inner.workers.get_mut(worker) {
                 w.last_seen = now;
@@ -1283,6 +1461,7 @@ impl Coordinator {
                     task_id,
                     attempt_id,
                 },
+                &self.metrics,
             )
             .await?;
             entry.next_attempt_id = entry.next_attempt_id.saturating_add(1);
@@ -1295,17 +1474,24 @@ impl Coordinator {
 
         let (kind, seed, wasm_sha256, fuel, output_bytes, memory_bytes) = lease_info;
         let input_sha256 = if kind.is_some() {
-            self.store
-                .load_task_input(job_id, task_id)
-                .await?
-                .map(|input| input.sha256)
+            timed_disk(
+                &self.metrics,
+                true,
+                self.store.load_task_input(job_id, task_id),
+            )
+            .await?
+            .map(|input| input.sha256)
         } else {
             None
         };
 
-        self.store
-            .save_attempt_lease(job_id, attempt_id, worker, device)
-            .await?;
+        timed_disk(
+            &self.metrics,
+            true,
+            self.store
+                .save_attempt_lease(job_id, attempt_id, worker, device),
+        )
+        .await?;
 
         let block = task_id.0 - 1;
         inner
@@ -1350,14 +1536,14 @@ impl Coordinator {
         attempt_id: AttemptId,
         now: Instant,
     ) -> Result<HeartbeatResponse, CoordinatorError> {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         let entry = inner
             .jobs
             .get_mut(&job_id)
             .ok_or_else(|| CoordinatorError::NotFound(format!("job {}", job_id.0)))?;
 
         if entry.handle.needs_reload() {
-            entry.handle.reload().await?;
+            timed_disk(&self.metrics, true, entry.handle.reload()).await?;
         }
 
         let attempt_state = entry
@@ -1380,7 +1566,12 @@ impl Coordinator {
         }
 
         if attempt_state == AttemptState::Leased {
-            apply_event_or_reload(&mut entry.handle, Event::StartAttempt { attempt_id }).await?;
+            apply_event_or_reload(
+                &mut entry.handle,
+                Event::StartAttempt { attempt_id },
+                &self.metrics,
+            )
+            .await?;
         }
 
         inner
@@ -1401,14 +1592,14 @@ impl Coordinator {
         job_id: JobId,
         attempt_id: AttemptId,
     ) -> Result<AbandonResponse, CoordinatorError> {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         let entry = inner
             .jobs
             .get_mut(&job_id)
             .ok_or_else(|| CoordinatorError::NotFound(format!("job {}", job_id.0)))?;
 
         if entry.handle.needs_reload() {
-            entry.handle.reload().await?;
+            timed_disk(&self.metrics, true, entry.handle.reload()).await?;
         }
 
         let attempt = entry.handle.state().attempt(attempt_id).ok_or_else(|| {
@@ -1435,14 +1626,18 @@ impl Coordinator {
             | AttemptState::Uploaded
             | AttemptState::Verifying
             | AttemptState::Expired => {
-                apply_event_or_reload(&mut entry.handle, Event::AbandonAttempt { attempt_id })
-                    .await?;
+                apply_event_or_reload(
+                    &mut entry.handle,
+                    Event::AbandonAttempt { attempt_id },
+                    &self.metrics,
+                )
+                .await?;
                 inner.deadlines.remove(&(job_id, attempt_id));
                 clear_attempt_worker(&mut inner, job_id, attempt_id);
             }
         }
 
-        run_post_change_checks_for_job(&self.store, &mut inner, job_id).await?;
+        run_post_change_checks_for_job(&self.store, &mut inner, job_id, &self.metrics).await?;
         Ok(AbandonResponse {
             status: "abandoned".to_owned(),
         })
@@ -1461,14 +1656,14 @@ impl Coordinator {
         reason: &str,
         now: Instant,
     ) -> Result<FailResponse, CoordinatorError> {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         let (task_id, attempt_state) = {
             let entry = inner
                 .jobs
                 .get_mut(&job_id)
                 .ok_or_else(|| CoordinatorError::NotFound(format!("job {}", job_id.0)))?;
             if entry.handle.needs_reload() {
-                entry.handle.reload().await?;
+                timed_disk(&self.metrics, true, entry.handle.reload()).await?;
             }
             let attempt = entry.handle.state().attempt(attempt_id).ok_or_else(|| {
                 CoordinatorError::NotFound(format!("job {} attempt {}", job_id.0, attempt_id.0))
@@ -1484,7 +1679,7 @@ impl Coordinator {
             .get(&job_id)
             .is_some_and(|list| list.iter().any(|f| f.attempt_id == attempt_id));
         if already_recorded {
-            run_post_change_checks_for_job(&self.store, &mut inner, job_id).await?;
+            run_post_change_checks_for_job(&self.store, &mut inner, job_id, &self.metrics).await?;
             return Ok(FailResponse {
                 status: "already_failed".to_owned(),
             });
@@ -1509,17 +1704,23 @@ impl Coordinator {
 
         // Record the failure before applying state changes so a restart between
         // recording and failing the job still fails the job on startup / tick().
-        if self.store.record_task_failure(job_id, &failure).await? {
+        if timed_disk(
+            &self.metrics,
+            true,
+            self.store.record_task_failure(job_id, &failure),
+        )
+        .await?
+        {
             inner.task_failures.entry(job_id).or_default().push(failure);
         }
 
         if attempt_state != AttemptState::Rejected {
-            advance_attempt_to_rejected(&mut inner, job_id, attempt_id, now).await?;
+            advance_attempt_to_rejected(&mut inner, job_id, attempt_id, now, &self.metrics).await?;
         }
         inner.deadlines.remove(&(job_id, attempt_id));
         clear_attempt_worker(&mut inner, job_id, attempt_id);
 
-        run_post_change_checks_for_job(&self.store, &mut inner, job_id).await?;
+        run_post_change_checks_for_job(&self.store, &mut inner, job_id, &self.metrics).await?;
         Ok(FailResponse {
             status: "failed".to_owned(),
         })
@@ -1545,8 +1746,7 @@ impl Coordinator {
         // This route is for pi only: custom tasks must use /output, which checks
         // the device and the size.
         let custom = self
-            .inner
-            .lock()
+            .lock_inner()
             .await
             .jobs
             .get(&job_id)
@@ -1573,7 +1773,7 @@ impl Coordinator {
         now: Instant,
     ) -> Result<ResultResponse, CoordinatorError> {
         let max_output = {
-            let inner = self.inner.lock().await;
+            let inner = self.lock_inner().await;
             let entry = inner
                 .jobs
                 .get(&job_id)
@@ -1607,7 +1807,7 @@ impl Coordinator {
         let digest = ResultDigest(digest_bytes);
         let audit = self.audit_bytes(job_id, attempt_id).await?;
 
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         if let Some(device) = device_check {
             ensure_attempt_device(&inner, job_id, attempt_id, device)?;
         }
@@ -1618,7 +1818,7 @@ impl Coordinator {
                 .get_mut(&job_id)
                 .ok_or_else(|| CoordinatorError::NotFound(format!("job {}", job_id.0)))?;
             if entry.handle.needs_reload() {
-                entry.handle.reload().await?;
+                timed_disk(&self.metrics, true, entry.handle.reload()).await?;
             }
             let state = entry.handle.state();
             let attempt = state.attempt(attempt_id).ok_or_else(|| {
@@ -1637,7 +1837,12 @@ impl Coordinator {
 
         // Already-accepted duplicate check.
         if attempt_state == AttemptState::Accepted {
-            let existing = self.store.load_result(job_id, attempt_id).await?;
+            let existing = timed_disk(
+                &self.metrics,
+                true,
+                self.store.load_result(job_id, attempt_id),
+            )
+            .await?;
             return match existing {
                 Some(stored) if stored.sha256 == sha256 && stored.bytes == bytes => {
                     Ok(ResultResponse {
@@ -1688,15 +1893,25 @@ impl Coordinator {
             )),
         };
         if let Some(msg) = audit_failed {
-            reject_and_block(&self.store, &mut inner, job_id, attempt_id, now).await?;
+            reject_and_block(
+                &self.store,
+                &mut inner,
+                job_id,
+                attempt_id,
+                now,
+                &self.metrics,
+            )
+            .await?;
             return Err(CoordinatorError::Conflict(msg));
         }
 
         // Save exact result bytes BEFORE any state transition.
-        if let Err(err) = self
-            .store
-            .save_result(job_id, attempt_id, &sha256, bytes)
-            .await
+        if let Err(err) = timed_disk(
+            &self.metrics,
+            true,
+            self.store.save_result(job_id, attempt_id, &sha256, bytes),
+        )
+        .await
         {
             return match err {
                 StorageError::ResultMismatch { .. } => Err(CoordinatorError::Conflict(format!(
@@ -1713,13 +1928,23 @@ impl Coordinator {
 
         if current == AttemptState::Leased {
             let entry = inner.jobs.get_mut(&job_id).expect("job exists");
-            apply_event_or_reload(&mut entry.handle, Event::StartAttempt { attempt_id }).await?;
+            apply_event_or_reload(
+                &mut entry.handle,
+                Event::StartAttempt { attempt_id },
+                &self.metrics,
+            )
+            .await?;
             current = AttemptState::Running;
         }
 
         if matches!(current, AttemptState::Running | AttemptState::Expired) {
             let entry = inner.jobs.get_mut(&job_id).expect("job exists");
-            apply_event_or_reload(&mut entry.handle, Event::UploadAttempt { attempt_id }).await?;
+            apply_event_or_reload(
+                &mut entry.handle,
+                Event::UploadAttempt { attempt_id },
+                &self.metrics,
+            )
+            .await?;
             inner.deadlines.insert((job_id, attempt_id), deadline);
             current = AttemptState::Uploaded;
         }
@@ -1729,6 +1954,7 @@ impl Coordinator {
             apply_event_or_reload(
                 &mut entry.handle,
                 Event::StartVerifyingAttempt { attempt_id },
+                &self.metrics,
             )
             .await?;
             inner.deadlines.insert((job_id, attempt_id), deadline);
@@ -1740,6 +1966,7 @@ impl Coordinator {
             apply_event_or_reload(
                 &mut entry.handle,
                 Event::CommitAttempt { attempt_id, digest },
+                &self.metrics,
             )
             .await?;
         }
@@ -1769,7 +1996,7 @@ impl Coordinator {
         }
         clear_attempt_worker(&mut inner, job_id, attempt_id);
 
-        run_post_change_checks_for_job(&self.store, &mut inner, job_id).await?;
+        run_post_change_checks_for_job(&self.store, &mut inner, job_id, &self.metrics).await?;
 
         Ok(ResultResponse {
             status: "accepted".to_owned(),
@@ -1778,10 +2005,10 @@ impl Coordinator {
     }
 
     async fn run_post_change_checks_all(&self) -> Result<(), CoordinatorError> {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock_inner().await;
         let job_ids: Vec<JobId> = inner.jobs.keys().copied().collect();
         for job_id in job_ids {
-            run_post_change_checks_for_job(&self.store, &mut inner, job_id).await?;
+            run_post_change_checks_for_job(&self.store, &mut inner, job_id, &self.metrics).await?;
         }
         Ok(())
     }
@@ -1798,6 +2025,7 @@ async fn advance_attempt_to_rejected(
     job_id: JobId,
     attempt_id: AttemptId,
     now: Instant,
+    metrics: &CoordinatorMetrics,
 ) -> Result<(), CoordinatorError> {
     // The deadline lets tick() clean up if a write fails part-way.
     inner.deadlines.insert((job_id, attempt_id), now);
@@ -1818,7 +2046,7 @@ async fn advance_attempt_to_rejected(
             _ => state == Some(AttemptState::Verifying),
         };
         if applies {
-            apply_event_or_reload(&mut entry.handle, event).await?;
+            apply_event_or_reload(&mut entry.handle, event, metrics).await?;
         }
     }
     inner.deadlines.remove(&(job_id, attempt_id));
@@ -1833,8 +2061,9 @@ async fn reject_and_block(
     job_id: JobId,
     attempt_id: AttemptId,
     now: Instant,
+    metrics: &CoordinatorMetrics,
 ) -> Result<(), CoordinatorError> {
-    advance_attempt_to_rejected(inner, job_id, attempt_id, now).await?;
+    advance_attempt_to_rejected(inner, job_id, attempt_id, now, metrics).await?;
 
     // Block by device name so all `--threads` lanes on that laptop stop together.
     if let Some(device) = inner.attempt_devices.get(&(job_id, attempt_id)).cloned() {
@@ -1856,31 +2085,32 @@ async fn reject_and_block(
                 let event = Event::AbandonAttempt {
                     attempt_id: attempt,
                 };
-                apply_event_or_reload(&mut entry.handle, event).await?;
+                apply_event_or_reload(&mut entry.handle, event, metrics).await?;
             }
             inner.deadlines.remove(&(job, attempt));
             clear_attempt_worker(inner, job, attempt);
         }
     }
     clear_attempt_worker(inner, job_id, attempt_id);
-    run_post_change_checks_for_job(store, inner, job_id).await
+    run_post_change_checks_for_job(store, inner, job_id, metrics).await
 }
 
 async fn apply_event_or_reload(
     handle: &mut JobHandle,
     event: Event,
+    metrics: &CoordinatorMetrics,
 ) -> Result<(), CoordinatorError> {
     if handle.needs_reload() {
-        handle.reload().await?;
+        timed_disk(metrics, true, handle.reload()).await?;
     }
-    match handle.apply(event).await {
+    match timed_disk(metrics, true, handle.apply(event)).await {
         Ok(_) => Ok(()),
         Err(
             err @ (StorageError::Conflict { .. }
             | StorageError::ReloadRequired { .. }
             | StorageError::CommitUncertain { .. }),
         ) => {
-            let _ = handle.reload().await;
+            let _ = timed_disk(metrics, true, handle.reload()).await;
             Err(CoordinatorError::Storage(err))
         }
         Err(err) => Err(CoordinatorError::Storage(err)),
@@ -1891,6 +2121,7 @@ async fn run_post_change_checks_for_job(
     store: &EventStore,
     inner: &mut CoordinatorInner,
     job_id: JobId,
+    metrics: &CoordinatorMetrics,
 ) -> Result<(), CoordinatorError> {
     let fail_reason = {
         let Some(entry) = inner.jobs.get(&job_id) else {
@@ -1906,9 +2137,9 @@ async fn run_post_change_checks_for_job(
     };
 
     if let Some(reason) = fail_reason {
-        store.set_job_failure_reason(job_id, &reason).await?;
+        timed_disk(metrics, true, store.set_job_failure_reason(job_id, &reason)).await?;
         let entry = inner.jobs.get_mut(&job_id).expect("job exists");
-        apply_event_or_reload(&mut entry.handle, Event::JobFail).await?;
+        apply_event_or_reload(&mut entry.handle, Event::JobFail, metrics).await?;
         if let JobKind::Generic(settings) = &mut entry.kind {
             settings.failure_reason = Some(reason);
         }
@@ -1935,15 +2166,15 @@ async fn run_post_change_checks_for_job(
             });
 
         if let Some(task_id) = fail_task_id {
-            apply_event_or_reload(&mut entry.handle, Event::FailTask { task_id }).await?;
+            apply_event_or_reload(&mut entry.handle, Event::FailTask { task_id }, metrics).await?;
             inner.deadlines.retain(|&(jid, _), _| jid != job_id);
             clear_job_workers(inner, job_id);
             return Ok(());
         }
 
         if entry.handle.state().all_tasks_committed() {
-            apply_event_or_reload(&mut entry.handle, Event::JobBeginAssembling).await?;
-            apply_event_or_reload(&mut entry.handle, Event::JobSucceed).await?;
+            apply_event_or_reload(&mut entry.handle, Event::JobBeginAssembling, metrics).await?;
+            apply_event_or_reload(&mut entry.handle, Event::JobSucceed, metrics).await?;
             inner.deadlines.retain(|&(jid, _), _| jid != job_id);
             clear_job_workers(inner, job_id);
             return Ok(());
@@ -1951,11 +2182,11 @@ async fn run_post_change_checks_for_job(
     }
 
     if entry.handle.state().job() == JobState::Assembling {
-        apply_event_or_reload(&mut entry.handle, Event::JobSucceed).await?;
+        apply_event_or_reload(&mut entry.handle, Event::JobSucceed, metrics).await?;
         inner.deadlines.retain(|&(jid, _), _| jid != job_id);
         clear_job_workers(inner, job_id);
     } else if entry.handle.state().job() == JobState::Cancelling {
-        apply_event_or_reload(&mut entry.handle, Event::JobFinishCancel).await?;
+        apply_event_or_reload(&mut entry.handle, Event::JobFinishCancel, metrics).await?;
         inner.deadlines.retain(|&(jid, _), _| jid != job_id);
         clear_job_workers(inner, job_id);
     }
@@ -2067,6 +2298,12 @@ async fn handle_list_workers(
     AxumState(coordinator): AxumState<Coordinator>,
 ) -> Json<Vec<WorkerStatusResponse>> {
     Json(coordinator.list_workers(Instant::now()).await)
+}
+
+async fn handle_get_metrics(
+    AxumState(coordinator): AxumState<Coordinator>,
+) -> Json<MetricsSnapshot> {
+    Json(coordinator.metrics_snapshot())
 }
 
 async fn handle_upload_module(

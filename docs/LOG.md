@@ -172,3 +172,29 @@
 - Fixed: worker clamped custom tasks to 1 KB output and 500M fuel; `/result` accepted custom-task answers; a failed write during lease left a block without a timer.
 - Added `orbit-cli`, `image-demo.ps1`, `--max-memory-mb` (default 128).
 - The timer fix has no fault-injection test yet. `image-demo.ps1` not yet run on Windows.
+
+## 2027-01-01 — Task 11 Part A: `orbit-sim` load simulator and baseline measurements
+- **Change:** Added measurement-only instrumentation to `orbit-coordinator` (`coordinator/src/lib.rs`: lock-free `CoordinatorMetrics`, `TimedLockGuard`, `timed_disk`, `MetricsSnapshot`, protected `GET /metrics` — zero changes to locking scope, transactions, `synchronous=FULL`, or state rules). Added workspace member `sim` (`orbit-sim`, zero new external crates) talking to a real release-built `orbit-coordinator` over HTTP using `orbit_worker::http::HttpClient`, distinct device names, precomputed `orbit_montecarlo::run_block` hits, 3 jobs x 1,000 blocks created before timing (creation time measured separately), 3 runs/scenario reporting median, `audit=10%` and `0%` (1, 10, 50, 200 workers), plus `200 workers x 1 s with real heartbeats`. Added `metrics_route_requires_token_and_records_timing` in `coordinator/tests/coordinator.rs`. Saved full benchmark results and laptop specs to `docs/BENCH.md`.
+- **Benchmark summary (medians, 27/27 runs `SUCCEEDED`, 0 errors, exact matching `hits`):**
+  - `audit10-w1-fast`: `38.11 tasks/s`, `create=7,414 ms`, `p95=31.3 ms`, `lock_held=58.9%`, `disk_in_lock=58.4%`, `audit=2.00 s (301)`
+  - `audit10-w10-fast`: `57.23 tasks/s`, `create=8,113 ms`, `p95=168.4 ms`, `lock_held=93.5%`, `disk_in_lock=93.0%`, `audit=2.23 s (301)`
+  - `audit10-w50-fast`: `61.15 tasks/s`, `create=6,636 ms`, `p95=626.3 ms`, `lock_held=94.8%`, `disk_in_lock=94.2%`, `audit=1.93 s (271)`
+  - `audit10-w200-fast`: `70.01 tasks/s`, `create=6,517 ms`, `p95=2,348.4 ms`, `lock_held=95.0%`, `disk_in_lock=94.3%`, `audit=1.76 s (292)`
+  - `audit0-w1-fast`: `38.96 tasks/s`, `create=6,225 ms`, `p95=32.4 ms`, `lock_held=58.8%`, `disk_in_lock=58.5%`
+  - `audit0-w10-fast`: `60.17 tasks/s`, `create=6,780 ms`, `p95=132.5 ms`, `lock_held=94.8%`, `disk_in_lock=94.2%`
+  - `audit0-w50-fast`: `61.08 tasks/s`, `create=6,775 ms`, `p95=662.7 ms`, `lock_held=94.7%`, `disk_in_lock=94.1%`
+  - `audit0-w200-fast`: `67.89 tasks/s`, `create=6,333 ms`, `p95=2,494.2 ms`, `lock_held=95.1%`, `disk_in_lock=94.4%`
+  - `audit10-w200-1000ms-hb`: `59.47 tasks/s`, `create=6,320 ms`, `run=50.45 s`, `p95=1,687.7 ms` (`hb=1,055.4 ms`), `lock_held=92.2%`, `disk_in_lock=91.4%`, `audit=2.29 s (325)`
+- **Test result:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` all passed across all workspace crates with zero warnings.
+  - `orbit-coordinator`: 2 (`audit.rs`) + 17 (`coordinator.rs`, including `metrics_route_requires_token_and_records_timing`) + 7 (`custom_tasks.rs`) passed.
+  - `orbit-core`: 14 unit tests + `properties.rs` passed.
+  - `orbit-montecarlo`: 1 passed.
+  - `orbit-sandbox`: 1 (`cache.rs`) + 4 (`sandbox.rs`) passed.
+  - `orbit-sdk`: 3 (`examples.rs`) passed.
+  - `orbit-storage`: 2 unit tests + 2 (`crash.rs`) + 5 (`storage.rs`) passed.
+  - `orbit-worker`: 3 unit tests + 3 (`custom_tasks.rs`) + 1 (`large_output.rs`) + 1 (`limits.rs`) + 2 (`worker.rs`) passed.
+- **Decisions & findings:**
+  - Every 3,000-block run executes exactly `21,006` separate SQLite write transactions (`synchronous=FULL`) while holding `CoordinatorInner`'s mutex (`2` per lease + `5` per completion + `6` to finish 3 jobs). Disk time inside the lock consumes `91.4–94.4%` of total wall-clock run time at 10–200 workers (~99.2% of lock hold time), capping throughput at `~60–70 tasks/s` and driving linear p95 growth.
+  - Spot checks run outside the lock and total only `1.76–2.29 s` (`~6.0–7.4 ms` avg); `audit=10%` vs `0%` shows no meaningful throughput difference.
+  - Job creation (`3 x 1,000` blocks) takes `~6.2–8.1 s` because each `AddTask` event commits in its own transaction.
+  - **Unfinished:** Task 11 Part B (optimizations) intentionally not started.

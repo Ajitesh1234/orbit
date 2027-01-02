@@ -1211,6 +1211,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-sim"
+version = "0.1.0"
+dependencies = [
+ "orbit-montecarlo",
+ "orbit-worker",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "orbit-storage"
 version = "0.1.0"
 dependencies = [
